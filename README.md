@@ -12,9 +12,12 @@
 
 ## 安装
 
-从 [GitHub Releases](https://github.com/joeljhou/gist-workspace/releases) 下载 `gist-workspace.user.js`，使用 Tampermonkey 导入。Chrome 扩展 ZIP 解压后可在 `chrome://extensions` 中通过「加载已解压的扩展程序」安装。两种版本任选一种，避免出现重复入口。
+- 油猴版可从 [GitHub 最新 Release](https://github.com/joeljhou/gist-workspace/releases/latest/download/gist-workspace.user.js) 或 [Greasy Fork](https://greasyfork.org/zh-CN/scripts/610637) 安装。旧版用户安装一次发布版后，Tampermonkey 会按自己的检查计划更新。
+- Chrome 扩展可在 [Chrome 应用商店](https://chromewebstore.google.com/detail/ldlimjfohlmdccjgfcojjkdhdhlhnkkd) 安装。商店审核期间也可下载 [同版本 ZIP](https://github.com/joeljhou/gist-workspace/releases/latest)，解压后在 `chrome://extensions` 通过「加载已解压的扩展程序」安装。两种版本任选一种，避免出现重复入口。
 
-从 GitHub 安装的脚本通过 `@updateURL` 和 `@downloadURL` 跟随 GitHub Releases。已安装旧版可从 Release 安装一次新版，Tampermonkey 随后按自己的检查计划自动更新。Greasy Fork 安装版通过 Greasy Fork 更新。Chrome 应用商店版的同版本 ZIP 需提交商店审核。
+GitHub 安装版直接跟随最新 Release 的 `.meta.js` 和 `.user.js`。Greasy Fork 已配置为定期同步 GitHub 最新 Release 的脚本，再通过自己的更新地址分发。Chrome 应用商店版使用同一个版本号和同一套功能，审核通过后由商店分发。
+
+发布新版本时，更新 `version.json`、运行双端验收，提交同版本的 Chrome ZIP 审核，并发布对应的 GitHub Release。Release 工作流为该版本构建两端资产；需要在同一天切换公开版本时，可以让 Chrome 审核通过后手动发布，再公开带完整资产的 GitHub Release。
 
 ## 构建和测试
 
