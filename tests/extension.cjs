@@ -63,7 +63,11 @@ async function run() {
     const homeBall = home.getByRole('button', { name: launchLabel, exact: true });
     await homeBall.waitFor();
     const mark = await homeBall.boundingBox();
-    assert.equal(mark.width, 40, 'CSP should allow isolated launcher styling');
+    assert.deepEqual([mark.width, mark.height, mark.x + mark.width], [41, 36, 1440], 'CSP should allow the flush dock styling');
+    assert.deepEqual(await homeBall.evaluate(button => {
+      const style = getComputedStyle(button);
+      return [style.borderRadius, style.backgroundColor, style.opacity];
+    }), ['36px 0px 0px 36px', 'rgb(255, 255, 255)', '0.7']);
     await home.waitForFunction(() => {
       const icon = document.querySelector('#gist-workspace-launcher').shadowRoot.querySelector('img');
       return icon.naturalWidth > 0 || !icon.nextElementSibling.hidden;
@@ -80,6 +84,7 @@ async function run() {
     await home.mouse.move(...center);
     await home.waitForTimeout(150);
     assert.equal(await createShortcut.isVisible(), false, 'Short hover must not reveal shortcuts');
+    assert.equal(await homeBall.evaluate(button => getComputedStyle(button, '::after').visibility), 'hidden', 'Short hover must not expose the tooltip');
     await home.mouse.move(5, 5);
     await home.waitForTimeout(520);
     assert.equal(await settings.isVisible(), false, 'Leaving early must cancel reveal');
@@ -87,11 +92,35 @@ async function run() {
     await home.mouse.move(...center);
     await createShortcut.waitFor();
     assert(Date.now() - entered >= 485, 'The shortcuts should wait ~500 ms before hovering opens them');
-    assert.equal(await settings.evaluate(button => getComputedStyle(button).backgroundColor), 'rgb(255, 255, 255)');
+    await home.waitForFunction(() => {
+      const button = document.querySelector('#gist-workspace-launcher').shadowRoot.querySelector('.gw-main');
+      return getComputedStyle(button, '::after').visibility === 'visible';
+    });
+    assert(Date.now() - entered >= 785, 'The main tooltip should wait ~800 ms');
+    assert.equal(await homeBall.evaluate(button => getComputedStyle(button, '::after').backgroundColor), 'rgb(0, 0, 0)');
+    for (const button of [createShortcut, settings]) {
+      assert.deepEqual(await button.evaluate(node => {
+        const { backgroundColor, color } = getComputedStyle(node);
+        return [backgroundColor, color];
+      }), ['rgb(255, 255, 255)', 'rgb(96, 123, 45)']);
+    }
     const createBox = await createShortcut.boundingBox();
     const settingsBox = await settings.boundingBox();
-    assert(createBox.y < mark.y && settingsBox.y > mark.y, 'Hover shortcuts should surround the launcher vertically');
-    await home.mouse.move(settingsBox.x + 10, settingsBox.y + 10, { steps: 12 });
+    assert.deepEqual([createBox.width, createBox.height, createBox.y - mark.y, settingsBox.y - mark.y], [36, 36, -46, 46]);
+    assert.deepEqual(await createShortcut.evaluate(button => {
+      const icon = button.firstElementChild.getBoundingClientRect();
+      const box = button.getBoundingClientRect();
+      return [icon.x + icon.width / 2 - box.x - box.width / 2, icon.y + icon.height / 2 - box.y - box.height / 2];
+    }), [0, 0], 'The plus glyph should be centered in its button');
+    await home.mouse.move(5, 5);
+    const left = Date.now();
+    await settings.waitFor({ state: 'hidden' });
+    assert(Date.now() - left >= 250, 'The shortcuts should wait ~160 ms and fade out for ~110 ms');
+    await home.mouse.move(...center);
+    await settings.waitFor();
+    await home.mouse.move(settingsBox.x + 10, settingsBox.y - 5, { steps: 12 });
+    await home.waitForTimeout(200);
+    assert.equal(await settings.isVisible(), true, 'Crossing the gap should keep the shortcuts open');
     await settings.click();
     const panel = home.getByRole('dialog', { name: '控制面板' });
     await panel.waitFor();
@@ -113,6 +142,23 @@ async function run() {
     const otherBall = another.getByRole('button', { name: launchLabel, exact: true });
     await otherBall.waitFor();
     await home.bringToFront();
+    await home.mouse.move(...center);
+    await home.mouse.down();
+    await home.mouse.move(820, center[1], { steps: 10 });
+    let moving = await homeBall.boundingBox();
+    assert.deepEqual([moving.x, moving.width, moving.height], [802, 36, 36], 'A horizontal drag should detach a round orb');
+    await home.mouse.move(420, 530, { steps: 12 });
+    moving = await homeBall.boundingBox();
+    assert.deepEqual([moving.x, moving.y], [402, 512]);
+    assert.equal(await settings.isVisible(), false, 'Dragging should hide shortcuts');
+    await home.mouse.up();
+    const docked = await homeBall.boundingBox();
+    assert.deepEqual([docked.x + docked.width, docked.y], [1440, 512], 'Release should snap to the right at the dropped height');
+    assert.equal(context.pages().length, 2, 'Release should not also open the workspace');
+    await another.waitForFunction(() => {
+      const orb = document.querySelector('#gist-workspace-launcher')?.shadowRoot.querySelector('.gw-main');
+      return orb?.getBoundingClientRect().top === 512;
+    });
     await homeBall.hover();
     await settings.click();
     await shouldHide.click();
@@ -131,6 +177,25 @@ async function run() {
     await homeBall.waitFor();
     await otherBall.waitFor();
     assert.equal(context.pages().length, 2, 'Showing a hidden launcher should leave existing tabs alone');
+    assert.equal((await otherBall.boundingBox()).y, docked.y, 'The dock position should survive reload');
+
+    await another.bringToFront();
+    const touch = await context.newCDPSession(another);
+    await touch.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 1 });
+    const touchBox = await otherBall.boundingBox();
+    await touch.send('Input.dispatchTouchEvent', {
+      type: 'touchStart', touchPoints: [{ x: touchBox.x + 19, y: touchBox.y + 18 }],
+    });
+    const touchSettings = another.getByRole('button', { name: '控制面板', exact: true });
+    await touchSettings.waitFor();
+    await touch.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    assert.equal(await touchSettings.isVisible(), true, 'Touch shortcuts should stay open after a long press');
+    assert.equal(context.pages().length, 2, 'Long press should not also open the workspace');
+    await touch.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: 10, y: 10 }] });
+    await touch.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    await touchSettings.waitFor({ state: 'hidden' });
+    await touch.send('Emulation.setTouchEmulationEnabled', { enabled: false });
+    await touch.detach();
 
     await home.bringToFront();
     const [library] = await Promise.all([context.waitForEvent('page'), homeBall.click()]);
@@ -168,7 +233,7 @@ async function run() {
     assert.equal(openedFromMenu.url(), 'https://gist.github.com/discover');
     assert.equal(another.url(), outside + '/other');
     assert.deepEqual(errors, []);
-    console.log('PASS: loaded MV3 extension, browser menu driver and per-tab label, strict-CSP launcher, 500 ms hover, keyboard navigation, light style, global hide/restore, library/create routing and original URL restoration.');
+    console.log('PASS: MV3 menus, strict-CSP launcher, dock and tooltip styles, hover and collapse timing, keyboard navigation, drag and snap, touch long press, global hide/restore and tab routing.');
   } catch (error) {
     for (const page of context.pages()) {
       console.error(page.url(), (await page.locator('html').ariaSnapshot({ timeout: 1000 }).catch(() => '')).slice(0, 1100));
