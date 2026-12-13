@@ -1,0 +1,20 @@
+// ==UserScript==
+// @name         Gist 工作台
+// @namespace    https://gist.github.com/
+// @version      __VERSION__
+// @description  在 GitHub Gist 中浏览、分类、创建和编辑代码片段、文档和提示词，可从各网页的悬浮球快速打开
+// @author       joeljhou
+// @homepageURL  https://github.com/joeljhou/gist-workspace
+// @supportURL   https://github.com/joeljhou/gist-workspace/issues
+// @icon         __GIST_ICON__
+// @match        https://*/*
+// @match        http://*/*
+// @noframes
+// @grant        GM_registerMenuCommand
+// @grant        GM_unregisterMenuCommand
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_addValueChangeListener
+// @grant        GM_openInTab
+// @run-at       document-idle
+// ==/UserScript==

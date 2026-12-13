@@ -1,0 +1,40 @@
+name: Build release assets
+on:
+  release:
+    types: [published]
+permissions:
+  contents: write
+concurrency:
+  group: release-assets-${{ github.event.release.tag_name }}
+  cancel-in-progress: false
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name }}
+      - name: Build and verify both versions
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          python3 scripts/build.py
+          version=$(jq -er .version version.json)
+          test "$RELEASE_TAG" = "v$version"
+          test "$(jq -er .version dist/extension/manifest.json)" = "$version"
+          node --check dist/gist-workspace.user.js
+          node --check dist/gist-workspace-greasyfork.user.js
+          for file in dist/extension/*.js; do node --check "$file"; done
+          unzip -t "dist/gist-workspace-chrome-$version.zip"
+      - name: Attach release files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          version=$(jq -er .version version.json)
+          assets=$(gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name')
+          for file in "gist-workspace-chrome-$version.zip" gist-workspace-greasyfork.user.js gist-workspace.user.js gist-workspace.meta.js; do
+            if ! printf '%s\n' "$assets" | grep -Fxq "$file"; then
+              gh release upload "$RELEASE_TAG" "dist/$file"
+            fi
+          done
