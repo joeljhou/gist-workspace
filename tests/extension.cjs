@@ -74,9 +74,20 @@ async function run() {
     assert.equal(firstActiveMenu, launchLabel);
     await home.evaluate(() => document.querySelector('#gist-workspace-launcher').shadowRoot.querySelector('.gw-main').click());
     assert.equal(context.pages().length, 1, 'A synthetic page click must not open a tab');
-    await homeBall.hover();
     const createShortcut = home.getByRole('button', { name: '创建 Gist', exact: true });
     const settings = home.getByRole('button', { name: '控制面板', exact: true });
+    const center = [mark.x + mark.width / 2, mark.y + mark.height / 2];
+    await home.mouse.move(...center);
+    await home.waitForTimeout(150);
+    assert.equal(await createShortcut.isVisible(), false, 'Short hover must not reveal shortcuts');
+    await home.mouse.move(5, 5);
+    await home.waitForTimeout(520);
+    assert.equal(await settings.isVisible(), false, 'Leaving early must cancel reveal');
+    const entered = Date.now();
+    await home.mouse.move(...center);
+    await createShortcut.waitFor();
+    assert(Date.now() - entered >= 485, 'The shortcuts should wait ~500 ms before hovering opens them');
+    assert.equal(await settings.evaluate(button => getComputedStyle(button).backgroundColor), 'rgb(255, 255, 255)');
     const createBox = await createShortcut.boundingBox();
     const settingsBox = await settings.boundingBox();
     assert(createBox.y < mark.y && settingsBox.y > mark.y, 'Hover shortcuts should surround the launcher vertically');
@@ -85,10 +96,17 @@ async function run() {
     const panel = home.getByRole('dialog', { name: '控制面板' });
     await panel.waitFor();
     assert((await panel.boundingBox()).x < mark.x);
+    assert.equal(await panel.evaluate(card => getComputedStyle(card).backgroundColor), 'rgb(255, 255, 255)');
     const shouldHide = panel.getByRole('switch', { name: '显示悬浮球' });
     assert.equal(await shouldHide.getAttribute('aria-checked'), 'true');
     await home.keyboard.press('Escape');
     await panel.waitFor({ state: 'hidden' });
+    await home.mouse.move(5, 5);
+    await home.getByText('Original control', { exact: true }).click();
+    await settings.waitFor({ state: 'hidden' });
+    await home.keyboard.press('Tab');
+    assert.equal(await homeBall.evaluate(button => button.matches(':focus-visible')), true);
+    assert.equal(await createShortcut.isVisible(), true, 'Keyboard focus should reveal shortcuts immediately');
 
     const another = await context.newPage();
     await another.goto(outside + '/other');
@@ -150,7 +168,7 @@ async function run() {
     assert.equal(openedFromMenu.url(), 'https://gist.github.com/discover');
     assert.equal(another.url(), outside + '/other');
     assert.deepEqual(errors, []);
-    console.log('PASS: loaded MV3 extension, browser menu driver and per-tab label, strict-CSP launcher, hover layout, global hide/restore, library/create routing and original URL restoration.');
+    console.log('PASS: loaded MV3 extension, browser menu driver and per-tab label, strict-CSP launcher, 500 ms hover, keyboard navigation, light style, global hide/restore, library/create routing and original URL restoration.');
   } catch (error) {
     for (const page of context.pages()) {
       console.error(page.url(), (await page.locator('html').ariaSnapshot({ timeout: 1000 }).catch(() => '')).slice(0, 1100));

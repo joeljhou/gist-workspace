@@ -160,6 +160,8 @@ async function run(mode) {
     await page.getByRole('button', { name: '关闭 Gist 工作台', exact: true }).filter({ has: page.locator('img') }).hover();
     const settings = page.getByRole('button', { name: '控制面板', exact: true });
     await settings.click();
+    const panel = page.getByRole('dialog', { name: '控制面板' });
+    await panel.getByText('隐藏后，可在浏览器工具栏的扩展菜单中选择「显示 Gist 悬浮球」。', { exact: true }).waitFor();
     const visibility = page.getByRole('switch', { name: '显示悬浮球' });
     await visibility.click();
     assert.equal(await visibility.getAttribute('aria-checked'), 'false');

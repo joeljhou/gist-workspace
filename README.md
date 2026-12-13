@@ -1,14 +1,13 @@
 # Gist 工作台
 
-在 GitHub Gist 里浏览、搜索、创建和编辑代码片段、Markdown 和 Prompt。工作台沿用浏览器已有的 GitHub 登录态。
+在 GitHub Gist 中浏览、搜索、创建和编辑多文件代码片段、Markdown 和 Prompt。工作台沿用浏览器已有的 GitHub 登录态。
 
-| 功能 | Tampermonkey | Chrome 扩展 |
-| --- | --- | --- |
-| 代码库、我的 Gist、收藏、公开搜索 | ✓ | ✓ |
-| 多文件创建和编辑、语言标签、源码高亮和预览 | ✓ | ✓ |
-| 悬浮球快捷创建、控制面板和隐藏恢复 | 普通 HTTP/HTTPS 网页 | 普通 HTTP/HTTPS 网页 |
-| 打开工作台与恢复原网页 | Tampermonkey 菜单 | Chrome 网页右键菜单 |
-| 隐藏后恢复悬浮球 | Tampermonkey 菜单 | Chrome 工具栏扩展图标 |
+## 使用
+
+- 在代码库、我的 Gist、收藏和公开搜索中查找片段，查看高亮源码，预览 Markdown 和 Prompt。
+- 在普通网页上，点击悬浮球进入代码库。悬停后可快速创建 Gist 或打开控制面板。
+- 在 GitHub Gist 页面，可通过悬浮球或浏览器菜单打开工作台或切回原网页。
+- 在控制面板关闭「显示悬浮球」即可隐藏。隐藏后，可在浏览器工具栏的扩展菜单中选择「显示 Gist 悬浮球」。
 
 ## 安装
 

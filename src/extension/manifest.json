@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Gist 工作台",
-  "description": "从网页打开 Gist 代码库，快速创建和管理代码片段。",
+  "description": "在 GitHub Gist 中浏览、搜索、创建和编辑多文件代码片段、Markdown 和 Prompt。",
   "icons": {
     "128": "icon.png"
   },

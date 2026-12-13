@@ -2,7 +2,6 @@
   'use strict';
 
   globalThis.gistWorkspacePlatform = {
-    recoveryHint: '点击 Chrome 工具栏里的 Gist 工作台图标恢复。',
     async readSetting(key, fallback) {
       const result = await chrome.storage.local.get({ [key]: fallback });
       return result[key];

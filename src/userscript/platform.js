@@ -6,7 +6,6 @@
   }
 
   globalThis.gistWorkspacePlatform = {
-    recoveryHint: '在 Tampermonkey 菜单中点击「显示 Gist 悬浮球」恢复。',
     readSetting(key, fallback) { return GM_getValue(key, fallback); },
     writeSetting(key, value) { GM_setValue(key, value); },
     watchSetting(key, callback) {
