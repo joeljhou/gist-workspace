@@ -216,12 +216,30 @@ async function run() {
     await library.getByRole('heading', { name: 'GitHub original', exact: true }).waitFor();
     await library.bringToFront();
     await library.getByRole('button', { name: launchLabel, exact: true }).waitFor();
+    const activeMark = library.locator('.gw-active-mark');
+    await activeMark.waitFor({ state: 'hidden' });
     assert.equal(await readMenuTitle(worker), launchLabel);
     await invokeMenu(worker, menuId);
     await library.getByRole('heading', { name: '代码库', exact: true }).waitFor();
+    await activeMark.waitFor();
+    assert.deepEqual(await activeMark.evaluate(mark => {
+      const { width, height, right, bottom, borderRadius, backgroundColor } = getComputedStyle(mark);
+      return [width, height, right, bottom, borderRadius, backgroundColor];
+    }), ['11px', '11px', '7px', '4px', '50%', 'rgb(104, 205, 82)']);
+    const activeBall = library.getByRole('button', { name: '关闭 Gist 工作台', pressed: true, exact: true });
+    const activeBox = await activeBall.boundingBox();
+    await library.mouse.move(activeBox.x + 19, activeBox.y + 18);
+    await library.mouse.down();
+    await library.mouse.move(activeBox.x - 50, activeBox.y + 18);
+    assert.deepEqual(await activeMark.evaluate(mark => {
+      const { right, bottom } = getComputedStyle(mark);
+      return [right, bottom];
+    }), ['2px', '2px']);
+    await library.mouse.up();
     assert.equal(await readMenuTitle(worker), restoreLabel);
     await invokeMenu(worker, menuId);
     await library.getByRole('heading', { name: 'GitHub original', exact: true }).waitFor();
+    await activeMark.waitFor({ state: 'hidden' });
     assert.equal(library.url(), nativeGist);
     assert.equal(await library.title(), 'GitHub Gist fixture');
     assert.equal(await readMenuTitle(worker), launchLabel);

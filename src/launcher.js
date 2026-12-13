@@ -23,9 +23,28 @@
 .gw-main img,.gw-icon-fallback{grid-area:1/1;pointer-events:none}
 .gw-main img{width:28px;height:28px;display:block}
 .gw-icon-fallback{font-size:16px;font-weight:750}
-.gw-main[aria-pressed="true"]::before{content:"✓";position:absolute;display:grid;place-items:center;right:4px;bottom:4px;width:11px;height:11px;border:1px solid #fff;border-radius:50%;background:var(--gw-accent);color:#fff;font-size:8px;font-weight:750}
+.gw-active-mark{
+  display:none;
+  position:absolute;
+  right:7px;
+  bottom:4px;
+  width:11px;
+  height:11px;
+  border-radius:50%;
+  background:#68cd52;
+  pointer-events:none;
+}
+.gw-main[aria-pressed="true"] .gw-active-mark{display:block}
+.gw-active-mark::before{
+  content:"";
+  position:absolute;
+  inset:0;
+  background:#fff;
+  clip-path:polygon(13% 53%,21% 47%,38% 60%,81% 23%,86% 29%,43% 83%);
+}
 .gw-launcher[data-dragging]{right:auto;left:0;top:0;width:var(--gw-orb-size);transform:translate3d(var(--gw-drag-x),var(--gw-drag-y),0)}
 .gw-launcher[data-dragging] .gw-main{padding:0;border-radius:50%;cursor:grabbing;opacity:1;transition:none}
+.gw-launcher[data-dragging] .gw-active-mark{right:2px;bottom:2px}
 .gw-launcher[data-dragging] .gw-shortcut{visibility:hidden;transition:none}
 .gw-launcher .gw-shortcut{right:5px;visibility:hidden;opacity:0;pointer-events:none;transform:translateX(-5px);filter:blur(1px);transition:opacity 110ms cubic-bezier(.4,0,1,1),filter 110ms cubic-bezier(.4,0,1,1),transform 110ms ease-in,visibility 0s linear 110ms;--gw-tooltip-delay:300ms}
 .gw-launcher:is([data-hover-open],[data-panel-open],:has(.gw-orb:focus-visible)):not([data-dragging]) .gw-shortcut{visibility:visible;opacity:1;pointer-events:auto;transform:none;filter:none;transition:opacity 280ms cubic-bezier(.16,1,.3,1),filter 280ms cubic-bezier(.16,1,.3,1),transform 250ms ease-out}
@@ -111,7 +130,9 @@
     fallback.hidden = true;
     icon.addEventListener('error', () => { icon.hidden = true; fallback.hidden = false; });
     icon.src = '__GIST_ICON__';
-    launcher.append(icon, fallback);
+    const activeMark = node('span', 'gw-active-mark');
+    activeMark.setAttribute('aria-hidden', 'true');
+    launcher.append(icon, fallback, activeMark);
 
     const createButton = control('gw-orb gw-shortcut gw-create', '创建 Gist', () => {
       resetHover();
