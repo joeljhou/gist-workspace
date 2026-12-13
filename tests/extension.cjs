@@ -100,9 +100,8 @@ async function run() {
     assert.equal(await homeBall.evaluate(button => getComputedStyle(button, '::after').backgroundColor), 'rgb(0, 0, 0)');
     for (const button of [createShortcut, settings]) {
       assert.deepEqual(await button.evaluate(node => {
-        const { backgroundColor, color } = getComputedStyle(node);
-        return [backgroundColor, color];
-      }), ['rgb(255, 255, 255)', 'rgb(96, 123, 45)']);
+        return [getComputedStyle(node).backgroundColor, getComputedStyle(node.firstElementChild).color];
+      }), ['rgb(255, 255, 255)', 'rgb(230, 255, 80)']);
     }
     const createBox = await createShortcut.boundingBox();
     const settingsBox = await settings.boundingBox();

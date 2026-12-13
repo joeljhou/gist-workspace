@@ -8,7 +8,7 @@
   const dragThreshold = 6;
   const orbSize = 36;
   const launcherStyles = `
-.gw-launcher{all:initial;position:fixed;z-index:2147483647;right:0;top:clamp(54px,var(--gw-top,335px),calc(100dvh - 90px));width:41px;height:${orbSize}px;direction:ltr;color:#333;color-scheme:light;font:13px/1.45 system-ui,-apple-system,"PingFang SC",sans-serif;pointer-events:none;--gw-accent:#607b2d;--gw-tint:#f1f5e8;--gw-orb-size:${orbSize}px;--gw-orb-shadow:0 0 10px #00000014}
+.gw-launcher{all:initial;position:fixed;z-index:2147483647;right:0;top:clamp(54px,var(--gw-top,335px),calc(100dvh - 90px));width:41px;height:${orbSize}px;direction:ltr;color:#333;color-scheme:light;font:13px/1.45 system-ui,-apple-system,"PingFang SC",sans-serif;pointer-events:none;--gw-brand:#e6ff50;--gw-accent:#607b2d;--gw-tint:#f1f5e8;--gw-orb-size:${orbSize}px;--gw-orb-shadow:0 0 10px #00000014}
 .gw-launcher *, .gw-launcher *::before, .gw-launcher *::after{box-sizing:border-box}
 .gw-launcher[hidden],.gw-launcher [hidden]{display:none!important}
 .gw-launcher::before{content:"";position:absolute;inset:-46px 0;pointer-events:none}
@@ -52,7 +52,12 @@
 .gw-launcher .gw-settings{top:46px}
 .gw-shortcut::before{content:"";position:absolute;inset:2px;border-radius:50%;transition:background-color 150ms ease;pointer-events:none}
 .gw-shortcut:hover::before{background:var(--gw-tint)}
-.gw-plus-icon,.gw-slider-icon{position:relative;pointer-events:none}
+.gw-plus-icon,.gw-slider-icon{
+  position:relative;
+  color:var(--gw-brand);
+  filter:drop-shadow(0 0 1px #43521d);
+  pointer-events:none;
+}
 .gw-plus-icon{display:grid;place-items:center;width:16px;height:16px}
 .gw-plus-icon::before,.gw-plus-icon::after{content:"";grid-area:1/1;width:14px;height:2px;border-radius:1px;background:currentColor}
 .gw-plus-icon::after{transform:rotate(90deg)}
