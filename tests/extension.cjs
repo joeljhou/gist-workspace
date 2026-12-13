@@ -97,11 +97,18 @@ async function run() {
       return getComputedStyle(button, '::after').visibility === 'visible';
     });
     assert(Date.now() - entered >= 785, 'The main tooltip should wait ~800 ms');
-    assert.equal(await homeBall.evaluate(button => getComputedStyle(button, '::after').backgroundColor), 'rgb(0, 0, 0)');
+    assert.equal(await homeBall.evaluate(button => getComputedStyle(button, '::after').backgroundColor), 'rgb(41, 43, 37)');
+    const logoCenter = await homeBall.locator('img:visible, .gw-icon-fallback:visible').evaluate(icon => {
+      const box = icon.getBoundingClientRect();
+      return box.x + box.width / 2;
+    });
     for (const button of [createShortcut, settings]) {
       assert.deepEqual(await button.evaluate(node => {
-        return [getComputedStyle(node).backgroundColor, getComputedStyle(node.firstElementChild).color];
-      }), ['rgb(255, 255, 255)', 'rgb(230, 255, 80)']);
+        const icon = node.firstElementChild;
+        const style = getComputedStyle(icon);
+        const iconBox = icon.getBoundingClientRect();
+        return [getComputedStyle(node).backgroundColor, style.backgroundColor, style.color, iconBox.x + iconBox.width / 2];
+      }), ['rgb(255, 255, 255)', 'rgb(230, 255, 80)', 'rgb(23, 27, 12)', logoCenter]);
     }
     const createBox = await createShortcut.boundingBox();
     const settingsBox = await settings.boundingBox();

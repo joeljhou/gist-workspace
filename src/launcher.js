@@ -8,7 +8,7 @@
   const dragThreshold = 6;
   const orbSize = 36;
   const launcherStyles = `
-.gw-launcher{all:initial;position:fixed;z-index:2147483647;right:0;top:clamp(54px,var(--gw-top,335px),calc(100dvh - 90px));width:41px;height:${orbSize}px;direction:ltr;color:#333;color-scheme:light;font:13px/1.45 system-ui,-apple-system,"PingFang SC",sans-serif;pointer-events:none;--gw-brand:#e6ff50;--gw-accent:#607b2d;--gw-tint:#f1f5e8;--gw-orb-size:${orbSize}px;--gw-orb-shadow:0 0 10px #00000014}
+.gw-launcher{all:initial;position:fixed;z-index:2147483647;right:0;top:clamp(54px,var(--gw-top,335px),calc(100dvh - 90px));width:41px;height:${orbSize}px;direction:ltr;color:#333;color-scheme:light;font:13px/1.45 system-ui,-apple-system,"PingFang SC",sans-serif;pointer-events:none;--gw-brand:#e6ff50;--gw-brand-ink:#171b0c;--gw-accent:#607b2d;--gw-tint:#f1f5e8;--gw-orb-size:${orbSize}px;--gw-orb-shadow:0 0 0 1px #171b0c0a,0 2px 8px #171b0c12}
 .gw-launcher *, .gw-launcher *::before, .gw-launcher *::after{box-sizing:border-box}
 .gw-launcher[hidden],.gw-launcher [hidden]{display:none!important}
 .gw-launcher::before{content:"";position:absolute;inset:-46px 0;pointer-events:none}
@@ -46,25 +46,42 @@
 .gw-launcher[data-dragging] .gw-main{padding:0;border-radius:50%;cursor:grabbing;opacity:1;transition:none}
 .gw-launcher[data-dragging] .gw-active-mark{right:2px;bottom:2px}
 .gw-launcher[data-dragging] .gw-shortcut{visibility:hidden;transition:none}
-.gw-launcher .gw-shortcut{right:5px;visibility:hidden;opacity:0;pointer-events:none;transform:translateX(-5px);filter:blur(1px);transition:opacity 110ms cubic-bezier(.4,0,1,1),filter 110ms cubic-bezier(.4,0,1,1),transform 110ms ease-in,visibility 0s linear 110ms;--gw-tooltip-delay:300ms}
-.gw-launcher:is([data-hover-open],[data-panel-open],:has(.gw-orb:focus-visible)):not([data-dragging]) .gw-shortcut{visibility:visible;opacity:1;pointer-events:auto;transform:none;filter:none;transition:opacity 280ms cubic-bezier(.16,1,.3,1),filter 280ms cubic-bezier(.16,1,.3,1),transform 250ms ease-out}
+.gw-launcher .gw-shortcut{right:4px;visibility:hidden;opacity:0;pointer-events:none;transform:translateX(-5px);transition:opacity 110ms cubic-bezier(.4,0,1,1),transform 110ms ease-in,visibility 0s linear 110ms;--gw-tooltip-delay:300ms}
+.gw-launcher:is([data-hover-open],[data-panel-open],:has(.gw-orb:focus-visible)):not([data-dragging]) .gw-shortcut{visibility:visible;opacity:1;pointer-events:auto;transform:none;transition:opacity 280ms cubic-bezier(.16,1,.3,1),transform 250ms ease-out}
 .gw-launcher .gw-create{top:-46px}
 .gw-launcher .gw-settings{top:46px}
 .gw-shortcut::before{content:"";position:absolute;inset:2px;border-radius:50%;transition:background-color 150ms ease;pointer-events:none}
 .gw-shortcut:hover::before{background:var(--gw-tint)}
-.gw-plus-icon,.gw-slider-icon{
+.gw-shortcut-icon{
   position:relative;
-  color:var(--gw-brand);
-  filter:drop-shadow(0 0 1px #43521d);
+  display:grid;
+  place-items:center;
+  width:20px;
+  height:20px;
+  border-radius:50%;
+  background:var(--gw-brand);
+  color:var(--gw-brand-ink);
   pointer-events:none;
 }
-.gw-plus-icon{display:grid;place-items:center;width:16px;height:16px}
-.gw-plus-icon::before,.gw-plus-icon::after{content:"";grid-area:1/1;width:14px;height:2px;border-radius:1px;background:currentColor}
+.gw-plus-icon::before,.gw-plus-icon::after{content:"";grid-area:1/1;width:10px;height:2px;border-radius:1px;background:currentColor}
 .gw-plus-icon::after{transform:rotate(90deg)}
-.gw-slider-icon{width:17px;height:14px;border:1px solid currentColor;border-radius:3px;background:linear-gradient(currentColor,currentColor) center 4px/11px 1px no-repeat,linear-gradient(currentColor,currentColor) center 8px/11px 1px no-repeat}
-.gw-slider-icon::before,.gw-slider-icon::after{content:"";position:absolute;width:4px;height:4px;border:1px solid currentColor;border-radius:50%;background:#fff}
-.gw-slider-icon::before{top:2px;left:4px}.gw-slider-icon::after{top:6px;right:4px}
-.gw-orb::after{content:attr(aria-label);position:absolute;right:calc(100% + 10px);top:50%;transform:translateY(-50%);width:max-content;max-width:max(0px,calc(100vw - 60px));padding:6px min(20px,4vw);border-radius:8px;background:#000;color:#fff;font:12px/1.5 system-ui,-apple-system,sans-serif;overflow-wrap:anywhere;pointer-events:none;visibility:hidden;opacity:0}
+.gw-slider-icon{align-content:center;gap:4px}
+.gw-slider-icon > span{position:relative;width:12px;height:2px;border-radius:1px;background:currentColor}
+.gw-slider-icon > span::before{
+  content:"";
+  position:absolute;
+  top:50%;
+  left:var(--gw-slider-thumb);
+  width:5px;
+  height:5px;
+  transform:translateY(-50%);
+  border:1.5px solid currentColor;
+  border-radius:50%;
+  background:var(--gw-brand);
+}
+.gw-slider-icon > span:first-child{--gw-slider-thumb:1px}
+.gw-slider-icon > span:last-child{--gw-slider-thumb:6px}
+.gw-orb::after{content:attr(aria-label);position:absolute;right:calc(100% + 8px);top:50%;transform:translateY(-50%);width:max-content;max-width:max(0px,calc(100vw - 58px));padding:4px min(9px,4vw);border-radius:6px;background:#292b25;color:#fff;font:12px/1.5 system-ui,-apple-system,sans-serif;overflow-wrap:anywhere;pointer-events:none;visibility:hidden;opacity:0}
 .gw-launcher:not([data-panel-open],[data-pressing]) .gw-orb:focus-visible::after{visibility:visible;opacity:1}
 @media(hover:hover){.gw-launcher:not([data-panel-open],[data-pressing]) .gw-orb:hover::after{visibility:visible;opacity:1;transition:visibility 0s var(--gw-tooltip-delay),opacity 0s var(--gw-tooltip-delay)}}
 .gw-panel{position:absolute;right:65px;top:var(--gw-panel-top,0px);width:min(256px,calc(100vw - 73px));max-height:calc(100dvh - 16px);overflow:auto;display:grid;gap:10px;padding:14px;border-radius:20px;background:#fff;box-shadow:2px 10px 24px #0e121614;pointer-events:auto}
@@ -143,7 +160,7 @@
       resetHover();
       create();
     });
-    createButton.append(node('span', 'gw-plus-icon'));
+    createButton.append(node('span', 'gw-shortcut-icon gw-plus-icon'));
     const panel = node('section', 'gw-panel');
     panel.id = 'gw-control-panel';
     panel.hidden = true;
@@ -152,7 +169,9 @@
     const settings = control('gw-orb gw-shortcut gw-settings', '控制面板', () => showPanel(panel.hidden));
     settings.setAttribute('aria-expanded', 'false');
     settings.setAttribute('aria-controls', panel.id);
-    settings.append(node('span', 'gw-slider-icon'));
+    const settingsIcon = node('span', 'gw-shortcut-icon gw-slider-icon');
+    settingsIcon.append(node('span'), node('span'));
+    settings.append(settingsIcon);
     const panelHeader = node('div', 'gw-panel-header');
     panelHeader.append(node('span', '', '控制面板'), control('gw-dismiss', '关闭控制面板', () => showPanel(false, { focus: true }), '×'));
     const visibility = control('gw-visibility', '显示悬浮球', async () => {
