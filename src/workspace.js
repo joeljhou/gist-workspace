@@ -590,8 +590,12 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
 .visibility-option input:focus-visible+.visibility-segment{outline:2px solid var(--lime);outline-offset:-2px}
 .visibility-option input:disabled+.visibility-segment{opacity:.52}
 /* Share dialog and feedback. */
-.share-dialog{margin:auto;width:min(510px,calc(100% - 24px));height:max-content;max-height:90dvh;padding:16px;border:1px solid var(--edge);border-radius:var(--radius);background:var(--surface);box-shadow:0 18px 60px #0009}
-.share-dialog::backdrop{background:#000a}
+:is(.share-dialog,.confirm-dialog){margin:auto;width:min(510px,calc(100% - 24px));height:max-content;max-height:90dvh;padding:16px;border:1px solid var(--edge);border-radius:var(--radius);background:var(--surface);box-shadow:0 18px 60px #0009}
+:is(.share-dialog,.confirm-dialog)::backdrop{background:#000a}
+.confirm-dialog{width:min(440px,calc(100% - 24px));padding:20px}
+.confirm-dialog h2{margin:0;font-size:18px}
+.confirm-dialog p{margin:10px 0;overflow-wrap:anywhere}
+.confirm-dialog .actions{justify-content:flex-end;margin-top:16px}
 .share-controls{display:grid;gap:7px;margin:14px 0 9px}
 .share-controls #share-type{justify-self:start;max-width:100%}
 @media(min-height:520px){.share-dialog:has(#share-type[open]){overflow:visible}}
@@ -742,11 +746,67 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
   shadow.append(dialog);
 
   let toastTimeout;
+  let confirmation;
   function inform(message) {
     clearTimeout(toastTimeout);
     toast.textContent = message;
     toast.hidden = false;
     toastTimeout = setTimeout(() => { toast.hidden = true; }, 3200);
+  }
+
+  function confirmAction({ title, message, label, action, working, success, trigger = shadow.activeElement }) {
+    if (!state.open || confirmation?.open || state.saving || state.actionPending) return;
+    const prompt = element('dialog', 'confirm-dialog');
+    const heading = element('h2', '', title);
+    heading.id = 'confirm-heading';
+    const description = element('p', 'heading-meta', message);
+    description.id = 'confirm-description';
+    prompt.setAttribute('aria-labelledby', heading.id);
+    prompt.setAttribute('aria-describedby', description.id);
+    const status = element('p', 'heading-meta');
+    status.setAttribute('role', 'status');
+    status.hidden = true;
+    const cancel = button('取消', () => prompt.close(), 'btn ghost');
+    cancel.autofocus = true;
+    const approve = button(label, async event => {
+      if (!event.isTrusted || !prompt.open || state.actionPending) return;
+      if (!working) {
+        prompt.close('confirmed');
+        action();
+        return;
+      }
+      state.actionPending = true;
+      cancel.disabled = approve.disabled = true;
+      status.hidden = false;
+      status.classList.remove('notice');
+      status.textContent = working;
+      try {
+        await action();
+        prompt.close('confirmed');
+        inform(success);
+      } catch (error) {
+        status.classList.add('notice');
+        status.textContent = error.message;
+      } finally {
+        state.actionPending = false;
+        cancel.disabled = approve.disabled = false;
+      }
+    }, 'btn danger');
+    const actions = element('div', 'actions');
+    actions.append(cancel, approve);
+    prompt.append(heading, description, status, actions);
+    prompt.addEventListener('cancel', event => {
+      event.stopPropagation();
+      if (state.actionPending) event.preventDefault();
+    });
+    prompt.addEventListener('close', () => {
+      prompt.remove();
+      if (confirmation === prompt) confirmation = undefined;
+      if (prompt.returnValue !== 'confirmed') trigger?.focus({ preventScroll: true });
+    });
+    dialog.append(prompt);
+    confirmation = prompt;
+    prompt.showModal();
   }
 
   function workspaceOpenKey() {
@@ -836,7 +896,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
 
   function openWorkspace(destination = 'current') {
     if (state.open) {
-      if (destination === 'create' && login && leaveDraft()) newGist();
+      if (destination === 'create' && login) leaveDraft(() => newGist());
       return;
     }
     state.open = true;
@@ -893,8 +953,16 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     return JSON.stringify(state.draft) !== state.draftStart;
   }
 
-  function leaveDraft() {
-    return !state.saving && (!isDirty() || window.confirm('放弃这次未保存的修改？'));
+  function leaveDraft(action) {
+    if (state.saving || confirmation?.open) return;
+    if (isDirty()) {
+      confirmAction({
+        title: '放弃未保存的修改？',
+        message: '离开后，这次草稿中的修改会丢失。',
+        label: '放弃修改',
+        action,
+      });
+    } else action();
   }
 
   function nativeWorkspacePath() {
@@ -905,7 +973,10 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
   }
 
   function closeWorkspace({ restorePage = false } = {}) {
-    if (!leaveDraft()) return;
+    leaveDraft(() => finishCloseWorkspace(restorePage));
+  }
+
+  function finishCloseWorkspace(restorePage) {
     const nativePath = login ? nativeWorkspacePath() : location.pathname;
     const currentPath = location.pathname.toLowerCase().replace(/\/$/, '') || '/';
     const samePage = currentPath === nativePath.toLowerCase() ||
@@ -1231,7 +1302,10 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
   }
 
   function setScope(scope, query, sort) {
-    if (!leaveDraft()) return;
+    leaveDraft(() => openScope(scope, query, sort));
+  }
+
+  function openScope(scope, query, sort) {
     const changed = scope !== state.scope;
     if (changed) {
       stopPublicSearch();
@@ -1249,13 +1323,13 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       state.page = 1;
       state.libraryScroll = 0;
     }
-    toLibrary(true);
+    toLibrary();
   }
 
   function renderTop() {
     if (!topActions.childElementCount) {
       if (login) {
-        const create = button('创建', () => { if (leaveDraft()) newGist(); }, 'nav-item');
+        const create = button('创建', () => leaveDraft(() => newGist()), 'nav-item');
         const library = button('代码库', () => setScope('language'), 'nav-item');
         const mine = button('我的 Gist', () => setScope('mine'), 'nav-item');
         const starred = button('我的收藏', () => setScope('starred'), 'nav-item');
@@ -1364,7 +1438,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
           query: '', publicQuery: '', page: 1, libraryScroll: 0,
           tag: '', visibility: 'all', languages: [], publicSort: 'best',
         });
-        toLibrary(true);
+        toLibrary();
         shadow.getElementById('library-query').focus({ preventScroll: true });
         return;
       }
@@ -2338,8 +2412,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     return source;
   }
 
-  function toLibrary(approved = false) {
-    if (!approved && !leaveDraft()) return;
+  function toLibrary() {
     state.detailRequest++;
     state.detail = null;
     state.draft = null;
@@ -2540,37 +2613,31 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
   }
 
   async function deleteGist(item) {
-    if (state.actionPending || !window.confirm('永久删除「' + titleOf(item) + '」？')) return;
-    state.actionPending = true;
-    try {
-      await postNativeForm(item.actions.delete);
-      const check = await fetch(sameSite(item.path), {cache:'no-store', credentials:'same-origin'});
-      if (check.status !== 404) throw new Error('GitHub 未确认删除。');
-      invalidateLibrary();
-      if (usingPublicSearch()) void startPublicSearch(publicSearch?.page);
-      toLibrary(true);
-      inform('Gist 已删除');
-    } catch (error) {
-      inform(error.message);
-    } finally {
-      state.actionPending = false;
-    }
+    await postNativeForm(item.actions.delete);
+    const check = await fetch(sameSite(item.path), {
+      cache: 'no-store', mode: 'same-origin', credentials: 'same-origin', signal: AbortSignal.timeout(20000),
+    });
+    if (check.status !== 404) throw new Error('GitHub 未确认删除，请打开原始 Gist 检查。');
+    invalidateLibrary();
+    if (usingPublicSearch()) void startPublicSearch(publicSearch?.page);
+    toLibrary();
   }
 
   async function publishGist(item) {
-    if (state.actionPending || !window.confirm('将「' + titleOf(item) + '」公开？GitHub Gist 公开后无法改回 Secret。')) return;
-    try {
-      const { doc } = await requestPage(item.path + '/edit');
-      const action = readAction(doc, item.path + '/make_public', 'put');
-      if (!action) throw new Error('当前 Gist 无法公开。');
-      const saved = await runAction(item, action, {message:'Gist 已公开', verify: next => next.isPublic === true});
-      if (saved) {
-        invalidateLibrary();
-        void loadLibrary();
-      }
-    } catch (error) {
-      inform(error.message);
+    const { doc } = await requestPage(item.path + '/edit');
+    const action = readAction(doc, item.path + '/make_public', 'put');
+    if (!action) throw new Error('GitHub 未提供转为公开的表单，请打开原始 Gist 检查。');
+    await postNativeForm(action);
+    const selection = state.selection;
+    await openDetail(item.path, null, { selection });
+    if (state.detail.isPublic !== true) {
+      state.detail = item;
+      state.selection = selection;
+      render();
+      throw new Error('GitHub 未确认公开，请打开原始 Gist 检查。');
     }
+    invalidateLibrary();
+    void loadLibrary();
   }
 
   async function forkGist(item) {
@@ -2638,7 +2705,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     panel.addEventListener('click', event => {
       if (event.target.closest('.btn')) {
         menu.open = false;
-        summary.focus({ preventScroll: true });
+        if (!confirmation?.open) summary.focus({ preventScroll: true });
       }
     });
     menu.append(summary, panel);
@@ -2770,8 +2837,24 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     subscription.id = 'gist-subscription';
     if (item.actions.subscriptions) extra.push(subscription);
     if (item.actions.desktop) extra.push(newExternalLink('在 GitHub Desktop 打开', item.actions.desktop));
-    if (item.editable && !item.isPublic) extra.push(button('转为公开', () => publishGist(item), 'btn danger'));
-    if (item.actions.delete) extra.push(button('删除 Gist', () => deleteGist(item), 'btn danger'));
+    if (item.editable && !item.isPublic) extra.push(button('转为公开', event => confirmAction({
+      title: '将 Gist 转为公开？',
+      message: '「' + titleOf(item) + '」将出现在公开列表和搜索结果中，公开后无法改回 Secret。',
+      label: '确认公开',
+      working: '正在公开 Gist…',
+      success: 'Gist 已公开',
+      action: () => publishGist(item),
+      trigger: event.currentTarget.closest('details').querySelector('summary'),
+    }), 'btn danger'));
+    if (item.actions.delete) extra.push(button('删除 Gist', event => confirmAction({
+      title: '永久删除 Gist？',
+      message: '「' + titleOf(item) + '」将从 GitHub Gist 永久删除。',
+      label: '确认删除',
+      working: '正在删除 Gist…',
+      success: 'Gist 已删除',
+      action: () => deleteGist(item),
+      trigger: event.currentTarget.closest('details').querySelector('summary'),
+    }), 'btn danger'));
     actions.append(share, moreMenu('更多 Gist 操作', extra));
     header.append(heading, actions);
 
@@ -3054,15 +3137,16 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       closeWorkspace();
       return;
     }
-    if (!leaveDraft()) return;
-    if (!state.detail) {
-      toLibrary(true);
-      return;
-    }
-    state.draft = null;
-    state.selection = state.previousSelection;
-    state.view = 'detail';
-    render();
+    leaveDraft(() => {
+      if (!state.detail) {
+        toLibrary();
+        return;
+      }
+      state.draft = null;
+      state.selection = state.previousSelection;
+      state.view = 'detail';
+      render();
+    });
   }
 
   function field(label, control) {
@@ -3494,7 +3578,17 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
 
     function removeFile(file) {
       if (draft.files.length === 1) return;
-      if ((file.content || file.originalName) && !window.confirm('从草稿移除「' + file.name + '」？')) return;
+      if (file.content || file.originalName) {
+        confirmAction({
+          title: '从草稿移除文件？',
+          message: '将从当前草稿移除「' + file.name + '」。',
+          label: '移除文件',
+          action: () => removeDraftFile(file),
+        });
+      } else removeDraftFile(file);
+    }
+
+    function removeDraftFile(file) {
       const selected = activeFile();
       const index = draft.files.indexOf(file);
       const scroll = tabs.scrollLeft;

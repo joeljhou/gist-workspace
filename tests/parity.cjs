@@ -15,12 +15,16 @@ const other = '/other/30000';
 const dist = path.join(__dirname, '../dist');
 const escape = value => String(value).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('"', '&quot;');
 const html = body => `<!doctype html><html><head><meta charset="utf-8"><meta name="user-login" content="fixture"><title>Fixture Gist</title></head><body>${body}</body></html>`;
-const form = (target, description, files) => html(`<form method="post" action="${target}">
+const mutationForm = (target, method) => `<form method="post" action="${target}">
+  <input type="hidden" name="_method" value="${method}">
+  <input type="hidden" name="authenticity_token" value="fixture-${method}">
+</form>`;
+const form = (target, description, files, actions = '') => html(`<form method="post" action="${target}">
   <input name="authenticity_token" value="fixture"><input name="gist[description]" value="${escape(description)}" maxlength="200">
   <div class="js-gist-files">${files.map(({ name, content }, index) => `<div class="js-gist-file">
   <input name="gist[contents][][oid]" value="${index}"><input class="js-gist-filename" value="${escape(name)}">
-  <textarea class="js-blob-contents">${escape(content)}</textarea></div>`).join('')}</div></form>`);
-const article = (target, description, files, secret) => html(`<main class="gist-content"><div class="gisthead">${secret ? '<span class="Label">Secret</span>' : ''}</div>
+  <textarea class="js-blob-contents">${escape(content)}</textarea></div>`).join('')}</div></form>${actions}`);
+const article = (target, description, files, secret, actions = '') => html(`<main class="gist-content"><div class="gisthead">${secret ? '<span class="Label">Secret</span>' : ''}${actions}</div>
   <div class="gist-description">${escape(description)}</div><a href="${target}/edit">Edit</a>
   ${files.map(({ name, content }, index) => `<div class="file"><div class="file-info"><a href="#file-${index}">${escape(name)}</a></div>
   <a href="${target}/raw/${encodeURIComponent(name)}">Raw</a>${content.split('\n').map(line => `<div class="blob-code-inner">${escape(line)}</div>`).join('')}</div>`).join('')}</main>`);
@@ -48,6 +52,7 @@ async function run(mode) {
     const saved = new Map();
     const keys = ['name', 'value', 'delete'];
     const writes = [];
+    const mutations = [];
     const keyPath = path.join(tmp, 'key.pem');
     const certPath = path.join(tmp, 'cert.pem');
     execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '2', '-subj', '/CN=Gist fixture',
@@ -60,10 +65,35 @@ async function run(mode) {
       const route = address.pathname;
       response.setHeader('Content-Type', 'text/html; charset=utf-8');
       if (request.headers.host === 'other.test') { response.end(html('<h1>Other site</h1>')); return; }
-      if (request.method === 'POST' && ['/', created].includes(route)) {
+      if (request.method === 'POST' && ['/', created, created + '/make_public'].includes(route)) {
         let body = '';
         for await (const chunk of request) body += chunk;
         const parts = new URLSearchParams(body);
+        if (route === created + '/make_public') {
+          if (parts.get('_method') !== 'put' || parts.get('authenticity_token') !== 'fixture-put') {
+            response.writeHead(422).end();
+            return;
+          }
+          mutations.push('publish');
+          isSecret = false;
+          response.writeHead(303, { Location: created }).end();
+          return;
+        }
+        if (route === created && parts.get('_method') === 'delete') {
+          if (parts.get('authenticity_token') !== 'fixture-delete') {
+            response.writeHead(422).end();
+            return;
+          }
+          if (!mutations.includes('delete')) {
+            mutations.push('delete');
+            response.writeHead(503).end();
+            return;
+          }
+          mutations.push('delete');
+          saved.clear();
+          response.writeHead(303, { Location: '/fixture' }).end();
+          return;
+        }
         const groups = Object.fromEntries(keys.map(field => [field, parts.getAll(`gist[contents][][${field}]`)]));
         // GitHub represents deletes as an optional field only for each deleted row. Process the wire order.
         let current;
@@ -88,8 +118,8 @@ async function run(mode) {
       else if (route === '/search') response.end(html('<h2>1 gist result</h2>' + row(other, 'public.py', 'Public result', 'print(42)')));
       else if (route === exhibit) response.end(article(exhibit, 'Language exhibit #Syntax', files, false));
       else if (route === exhibit + '/edit') response.end(form(exhibit, 'Language exhibit #Syntax', files));
-      else if (route === created) response.end(article(created, savedTitle, [...saved.values()], isSecret));
-      else if (route === created + '/edit') response.end(form(created, savedTitle, [...saved.values()]));
+      else if (route === created && saved.size) response.end(article(created, savedTitle, [...saved.values()], isSecret, mutationForm(created, 'delete')));
+      else if (route === created + '/edit' && saved.size) response.end(form(created, savedTitle, [...saved.values()], isSecret ? mutationForm(created + '/make_public', 'put') : ''));
       else if (route === other) response.end(article(other, 'Public result', publicFiles, false));
       else if (route === other + '/raw/public.py') response.writeHead(200, { 'Content-Type': 'text/plain' }).end('print(42)');
       else response.writeHead(404).end();
@@ -104,6 +134,8 @@ async function run(mode) {
     browser.setDefaultTimeout(9000);
     const errors = [];
     const page = browser.pages()[0];
+    const browserDialogs = [];
+    page.on('dialog', async prompt => { browserDialogs.push(prompt.type()); await prompt.dismiss(); });
     const service = browser.serviceWorkers()[0] ?? await browser.waitForEvent('serviceworker');
     if (mode === 'tampermonkey') await installUserscript(page, new URL(service.url()).hostname);
     page.on('pageerror', error => errors.push(error.message));
@@ -167,6 +199,63 @@ async function run(mode) {
     await visible.click();
     await hidden.click();
     await visible.waitFor();
+
+    await page.getByRole('button', { name: '编辑', exact: true }).click();
+    const readmeTab = page.locator('.draft-tab').filter({ has: page.getByRole('button', { name: 'README.md', exact: true }) });
+    const remove = readmeTab.getByRole('button', { name: '删除文件 README.md', exact: true });
+    const removePrompt = page.getByRole('dialog', { name: '从草稿移除文件？', exact: true });
+    await remove.click();
+    await removePrompt.getByRole('button', { name: '取消' }).click();
+    await remove.waitFor();
+    await remove.click();
+    await removePrompt.getByRole('button', { name: '移除文件' }).click();
+    await readmeTab.waitFor({ state: 'detached' });
+    assert.equal(saved.get('README.md').content, '# Fixture Markdown', 'Removing a draft file should not write to GitHub');
+    const discard = page.getByRole('dialog', { name: '放弃未保存的修改？', exact: true });
+    await page.getByRole('button', { name: '代码库', exact: true }).click();
+    await discard.waitFor();
+    await page.keyboard.press('Escape');
+    await discard.waitFor({ state: 'hidden' });
+    await page.getByRole('textbox', { name: '文件内容' }).waitFor();
+    await page.getByRole('button', { name: '取消', exact: true }).click();
+    await discard.getByRole('button', { name: '放弃修改' }).click();
+    await page.getByRole('button', { name: 'README.md', exact: true }).waitFor();
+
+    const more = page.getByLabel('更多 Gist 操作', { exact: true });
+    const publish = page.getByRole('button', { name: '转为公开', exact: true });
+    const publishPrompt = page.getByRole('dialog', { name: '将 Gist 转为公开？', exact: true });
+    await more.click();
+    await publish.click();
+    await publishPrompt.getByRole('button', { name: '取消' }).click();
+    await publishPrompt.waitFor({ state: 'hidden' });
+    assert.deepEqual(mutations, []);
+    assert.equal(isSecret, true);
+    await more.click();
+    await publish.click();
+    await publishPrompt.getByRole('button', { name: '确认公开' }).click();
+    await page.getByText('Gist 已公开', { exact: true }).waitFor();
+    await page.locator('.detail-tags').getByText('公开', { exact: true }).waitFor();
+    assert.deepEqual(mutations, ['publish']);
+
+    const deleteButton = page.getByRole('button', { name: '删除 Gist', exact: true });
+    const deletePrompt = page.getByRole('dialog', { name: '永久删除 Gist？', exact: true });
+    await more.click();
+    await deleteButton.click();
+    await deletePrompt.getByRole('button', { name: '取消' }).click();
+    await deletePrompt.waitFor({ state: 'hidden' });
+    assert.deepEqual(mutations, ['publish']);
+    await more.click();
+    await deleteButton.click();
+    await deletePrompt.getByRole('button', { name: '确认删除' }).click();
+    await deletePrompt.getByText('GitHub Gist 返回 HTTP 503。', { exact: true }).waitFor();
+    assert.equal(saved.size, 2);
+    await deletePrompt.getByRole('button', { name: '确认删除' }).click();
+    await page.getByText('Gist 已删除', { exact: true }).waitFor();
+    await page.getByRole('button', { name: '打开 Language exhibit', exact: true }).waitFor();
+    assert.deepEqual(mutations, ['publish', 'delete', 'delete']);
+    assert.equal(saved.size, 0);
+    assert.deepEqual(browserDialogs, []);
+
     const external = await browser.newPage();
     await external.goto('https://other.test/');
     const externalBall = external.getByRole('button', { name: '打开 Gist 工作台', exact: true });
@@ -176,7 +265,7 @@ async function run(mode) {
     assert.equal(library.url(), origin + '/');
     assert.equal(external.url(), 'https://other.test/');
     assert.deepEqual(errors, []);
-    console.log(`PASS ${mode}: library, starred, public search/raw, 52 languages, Markdown and Prompt preview, create Secret, edit/rename, launcher visibility and external website routing.`);
+    console.log(`PASS ${mode}: library, search, 52 languages, previews, draft confirmations, publish/delete with cancellation and retry, launcher and routing.`);
   } finally {
     await browser?.close();
     fixture?.close();
