@@ -290,14 +290,17 @@
   document.documentElement.append(host);
   const libraryCache = new Map();
   const libraryTagSuggestions = new WeakMap();
+  const wordWrapSetting = 'wordWrap';
   let editorResizeObserver;
+  let syncWordWrap;
+  let wordWrapChanged = false;
   let publicSearch;
   let refineTimer;
   let libraryRenderFrame;
   const state = {
     open: false, view: 'library', items: [], next: null, loading: false, loaded: false,
     error: '', tag: '', query: '', publicQuery: '', detail: null, draft: null,
-    selection: 0, saving: false, detailRequest: 0, wrap: null, libraryScroll: 0,
+    selection: 0, saving: false, detailRequest: 0, wordWrap: true, libraryScroll: 0,
     scope: 'mine', page: 1, visibility: 'all', languages: [],
     personalSort: 'created-desc', publicSort: 'best', starredSort: 'created-desc',
   };
@@ -510,8 +513,8 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
 .source.detail-source .line{min-height:var(--line-step)}
 .source.detail-source .line>.number{width:max(4.3ch,var(--line-number-width,0ch));margin-right:12px;border-right:1px solid var(--line);background:var(--code);position:sticky;left:0}
 .source.detail-source .text{padding-right:12px}
-.source.detail-source.wrap .line{min-width:0}
-.source.detail-source.wrap .text{white-space:pre-wrap;overflow-wrap:anywhere}
+.editor.word-wrap .detail-source .line{min-width:0}
+.editor.word-wrap .detail-source .text{white-space:pre-wrap;overflow-wrap:anywhere}
 .source .token-comment,.source .token-prolog,.source .token-doctype{color:#a4b296}
 .source .token-keyword,.source .token-important,.source .token-atrule,.source .token-tag,.source .token-code-language{color:#89bafa}
 .source .token-string,.source .token-char,.source .token-attr-value,.source .token-regex,.source .token-url,.source .token-header-value{color:#e6ae96}
@@ -547,7 +550,8 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
 .rendered-md p{margin:0 0 10px}
 .rendered-md a{color:#abd7f2;text-decoration:underline;text-underline-offset:2px}
 .rendered-md pre,.rendered-md :not(pre)>code{padding:2px 4px;background:var(--input);border-radius:4px;font-family:var(--mono)}
-.rendered-md pre{white-space:pre-wrap;padding:10px}
+.rendered-md pre{white-space:pre;overflow-x:auto;overflow-wrap:normal;padding:10px}
+.editor.word-wrap .rendered-md pre{white-space:pre-wrap;overflow-wrap:anywhere}
 .rendered-md blockquote{margin-inline:0;padding-left:12px;color:var(--muted);border-left:3px solid var(--edge)}
 .rendered-md table{border-collapse:collapse}
 .rendered-md th,.rendered-md td{padding:4px 8px;border:1px solid var(--edge)}
@@ -573,7 +577,10 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
 .editor-input{position:relative;display:block;width:100%;min-height:clamp(250px,42dvh,490px);resize:vertical;padding:10px var(--inset) 10px calc(var(--gutter) + var(--inset));border:0;background:transparent;color:var(--ink);caret-color:var(--ink);outline-offset:-3px}
 .edit-highlight,.edit-gutter{position:absolute;inset:0;overflow:hidden;pointer-events:none;user-select:none;white-space:pre}
 .edit-highlight.source{padding:10px var(--inset) 10px calc(var(--gutter) + var(--inset));color:var(--ink);font:13px/20px var(--mono);font-variant-ligatures:none}
-.edit-surface.soft-wrap .edit-highlight{white-space:pre-wrap;overflow-wrap:break-word}
+.editor.word-wrap .edit-highlight{white-space:pre-wrap;overflow-wrap:break-word}
+.edit-line{display:block;position:relative;min-height:20px;unicode-bidi:plaintext}
+.edit-line[data-number]::before{content:attr(data-number);position:absolute;top:0;left:calc(-1 * (var(--gutter) + var(--inset)));width:var(--gutter);padding-right:8px;color:var(--subtle);text-align:right}
+.edit-surface:not(.highlighted) .edit-highlight{color:transparent}
 .edit-highlight .token{font-weight:inherit!important;font-style:normal!important}
 .edit-gutter{inset-inline-end:auto;width:var(--gutter);padding:10px 8px;border-right:1px solid var(--line);color:var(--subtle);text-align:right}
 .edit-surface.highlighted .editor-input,.edit-surface.highlighted .editor-input::selection{color:transparent}
@@ -624,6 +631,30 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     node.type = 'button';
     node.addEventListener('click', onClick);
     return node;
+  }
+
+  function setWordWrap(value) {
+    wordWrapChanged = true;
+    if (state.wordWrap === value) return;
+    state.wordWrap = value;
+    syncWordWrap?.();
+  }
+
+  function wordWrapButton(editor, updateEditor) {
+    const toggle = button('自动换行', async () => {
+      setWordWrap(!state.wordWrap);
+      try {
+        await platform.writeSetting(wordWrapSetting, state.wordWrap);
+      } catch {
+        inform('无法保存自动换行偏好');
+      }
+    }, 'btn ghost');
+    syncWordWrap = () => {
+      toggle.setAttribute('aria-pressed', String(state.wordWrap));
+      editor.classList.toggle('word-wrap', state.wordWrap);
+      updateEditor?.();
+    };
+    return toggle;
   }
 
   const iconPaths = {
@@ -983,6 +1014,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       (nativePath === starredPath && isStarredPath(currentPath));
     if (state.view === 'library') state.libraryScroll = dialog.scrollTop;
     editorResizeObserver?.disconnect();
+    syncWordWrap = undefined;
     stopPublicSearch();
     state.detailRequest++;
     state.open = false;
@@ -1354,6 +1386,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
   function render() {
     renderTop();
     editorResizeObserver?.disconnect();
+    syncWordWrap = undefined;
     main.replaceChildren();
     if (!login) {
       main.append(element('h1', '', '我的 Gist'), element('p', 'empty', '登录 GitHub Gist 后重新打开工作台。'));
@@ -2391,7 +2424,6 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     else {
       source.tabIndex = 0;
       source.setAttribute('aria-label', filename + ' 源码');
-      source.classList.toggle('wrap', state.wrap ?? isMarkdown(filename));
     }
     const limit = preview ? 8 : 2500;
     const normalized = content.replace(/\r\n?/g, '\n').replace(/\n$/, '');
@@ -2505,7 +2537,6 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     state.draft = null;
     state.selection = selection;
     if (!sameDetail) {
-      state.wrap = null;
       state.markdownView = false;
       state.commentDraft = '';
     }
@@ -3061,13 +3092,6 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     );
     bar.querySelector('.editor-tools')?.remove();
     const tools = element('div', 'editor-tools');
-    const wrapping = () => state.wrap ?? isMarkdown(file.name);
-    const wrap = button('换行', () => {
-      state.wrap = !wrapping();
-      wrap.setAttribute('aria-pressed', String(state.wrap));
-      editor.querySelector('.detail-source')?.classList.toggle('wrap', state.wrap);
-    }, 'btn ghost wrap-button');
-    wrap.setAttribute('aria-pressed', String(wrapping()));
     const canPreview = file.markdown || (isMarkdown(file.name) && file.content !== undefined);
     if (canPreview) {
       const markdown = button(state.markdownView ? '源码' : '预览', () => {
@@ -3082,7 +3106,8 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     if (!file.incomplete && file.content !== undefined) {
       tools.append(button('复制', () => copyContent(file.content), 'btn ghost'));
     }
-    if (!state.markdownView) tools.append(wrap);
+    tools.append(wordWrapButton(editor));
+    syncWordWrap();
     bar.append(tools);
 
     editor.querySelector('.editor-body')?.remove();
@@ -3699,7 +3724,6 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     const area = element('textarea', 'editor-input');
     area.value = file.content ?? '';
     area.spellcheck = false;
-    area.wrap = isMarkdown(file.name) ? 'soft' : 'off';
     area.placeholder = '在这里输入代码、Markdown 或提示词…';
     area.setAttribute('aria-label', '文件内容');
     const footer = element('div', 'editor-footer');
@@ -3728,6 +3752,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
         element('p', 'rendered-md heading-meta', '输入 Markdown 内容后，预览将显示在这里。'));
     }
     function syncScroll() {
+      if (surface.hidden) return;
       const bottom = (area.offsetHeight - area.clientHeight) + 'px';
       gutter.style.bottom = bottom;
       highlight.style.bottom = bottom;
@@ -3736,25 +3761,23 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       highlight.scrollTop = area.scrollTop;
       highlight.scrollLeft = area.scrollLeft;
     }
-    function setHighlightVisible(visible) {
-      highlight.hidden = !visible;
-      surface.classList.toggle('highlighted', visible);
-    }
-    function paintHighlight(content, grammar) {
+    function paintOverlay(content, grammar, wrappedNumbers) {
       if (!area.isConnected) return;
-      const { lines, colored } = tokenLines(content, grammar, 2500, editorTextLimit);
-      setHighlightVisible(colored);
-      if (!colored) {
-        highlight.replaceChildren();
-        return;
+      const { lines, colored } = grammar || wrappedNumbers ? tokenLines(content, grammar, 2500, editorTextLimit) :
+        { lines: [], colored: false };
+      highlight.hidden = !colored && !wrappedNumbers;
+      surface.classList.toggle('highlighted', colored);
+      const rows = document.createDocumentFragment();
+      if (!highlight.hidden) {
+        for (const [index, segments] of lines.entries()) {
+          // Each logical line grows with its text and carries just one number.
+          const row = element('span', 'edit-line');
+          if (wrappedNumbers) row.dataset.number = index + 1;
+          appendTokenLine(row, segments);
+          rows.append(row);
+        }
       }
-      const tokens = document.createDocumentFragment();
-      for (const segments of lines) {
-        appendTokenLine(tokens, segments);
-        // A final empty visual line keeps the hidden textarea and its overlay aligned.
-        tokens.append('\n');
-      }
-      highlight.replaceChildren(tokens);
+      highlight.replaceChildren(rows);
       syncScroll();
     }
     function updateEditor(deferHighlight = false) {
@@ -3762,29 +3785,25 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       let count = 1;
       for (let offset = content.indexOf('\n'); offset !== -1; offset = content.indexOf('\n', offset + 1)) count++;
       lines.textContent = count + ' 行';
-      const softWrap = area.wrap !== 'off';
-      const numbered = !softWrap && count <= 2500;
-      surface.classList.toggle('soft-wrap', softWrap);
+      const numbered = count <= 2500;
+      const wrappedNumbers = numbered && state.wordWrap;
       surface.classList.toggle('numbered', numbered);
       gutter.hidden = !numbered;
-      if (numbered && count !== gutterCount) {
-        gutter.textContent = Array.from({ length: count }, (_, index) => index + 1).join('\n');
-        gutterCount = count;
+      const unwrappedCount = numbered && !state.wordWrap ? count : 0;
+      if (unwrappedCount !== gutterCount) {
+        gutterCount = unwrappedCount;
+        gutter.textContent = Array.from({ length: gutterCount }, (_, index) => index + 1).join('\n');
       }
       const { grammar } = picker.syncSelection();
       const canHighlight = !composing && count <= 2500 && content.length > 0 &&
         content.length <= editorTextLimit && hasGrammar(grammar);
       clearTimeout(highlightTimer);
-      if (!canHighlight) {
-        setHighlightVisible(false);
-        highlight.replaceChildren();
-      } else if (deferHighlight) {
-        setHighlightVisible(false);
-        highlightTimer = setTimeout(() => paintHighlight(content, grammar), 70);
+      if (canHighlight && deferHighlight) {
+        paintOverlay(content, null, wrappedNumbers);
+        highlightTimer = setTimeout(() => paintOverlay(content, grammar, wrappedNumbers), 70);
       } else {
-        paintHighlight(content, grammar);
+        paintOverlay(content, canHighlight ? grammar : null, wrappedNumbers);
       }
-      if (numbered) syncScroll();
     }
     area.addEventListener('input', () => {
       file.content = area.value;
@@ -3812,14 +3831,16 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     body.append(surface, previewPane, footer);
     tools.replaceChildren(previewButton);
     if (draft.path) tools.append(iconButton('edit', '修改文件名', startRename));
-    tools.append(picker.field);
+    tools.append(picker.field, wordWrapButton(editor, () => {
+      area.wrap = state.wordWrap ? 'soft' : 'off';
+      updateEditor();
+    }));
     const previous = editor.querySelector('.editor-body');
     if (previous) previous.replaceWith(body);
     else editor.append(body);
-    updateEditor();
+    syncWordWrap();
     updatePreview();
     return () => {
-      area.wrap = isMarkdown(file.name) ? 'soft' : 'off';
       updateEditor();
       updatePreview();
     };
@@ -3879,6 +3900,11 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     inform(draft.path ? '已保存到 GitHub Gist' : '已在 GitHub 创建 Gist');
     await loadLibrary();
   }
+
+  platform.watchSetting(wordWrapSetting, value => setWordWrap(value !== false));
+  void Promise.resolve(platform.readSetting(wordWrapSetting, true)).then(value => {
+    if (!wordWrapChanged) setWordWrap(value !== false);
+  }).catch(() => {});
 
   const currentUrl = new URL(location.href);
   const launchHash = /^#gist-workspace=(library|create)$/.exec(currentUrl.hash);
