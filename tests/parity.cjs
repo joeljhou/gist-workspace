@@ -170,18 +170,27 @@ async function run(mode) {
     }
     await page.getByRole('button', { name: '创建', exact: true }).click();
     const editor = page.getByRole('textbox', { name: '文件内容' });
+    const titleEdit = page.getByRole('textbox', { name: '修改标题', exact: true });
+    const title = 'Fixture Gist title';
+    await page.getByRole('button', { name: '修改标题：创建 Gist', exact: true }).click();
+    await titleEdit.hover();
+    await titleEdit.fill(title);
+    await editor.hover();
+    await page.getByRole('heading', { name: title, exact: true }).waitFor();
     const wrap = page.getByRole('button', { name: '自动换行', exact: true });
     const shellCommand = `printf '%s\\n' ${"'alpha beta delta'\t".repeat(80)}'${'x'.repeat(1700)}'`;
     const shellSource = `${shellCommand}\n# next logical line\n`;
     const markdownSource = '# Fixture Markdown\n\n```bash\n' + shellCommand + '\n```';
     await editor.fill('% MATLAB fixture\nA = [1 2; 3 4];');
-    await renameFile(page, '代码 1.txt', 'sample.m');
+    await (await editFileName(page, '代码 1.txt', 'sample.m')).press('Tab');
     await page.getByRole('button', { name: '新增文件', exact: true }).click();
     await editor.fill(markdownSource);
-    await renameFile(page, '代码 2.txt', 'README.md');
+    await (await editFileName(page, '代码 2.txt', 'README.md')).press('Enter');
     await page.getByRole('button', { name: '新增文件', exact: true }).click();
     await editor.fill(shellSource);
-    await renameFile(page, '代码 3.txt', 'long.sh');
+    const shellName = await editFileName(page, '代码 3.txt', 'long.sh');
+    await shellName.hover();
+    await editor.hover();
     const shellTab = page.getByRole('button', { name: 'long.sh', exact: true });
     const readme = page.getByRole('button', { name: 'README.md', exact: true });
     const wrappedLines = page.locator('.edit-highlight .edit-line[data-number]');
@@ -241,6 +250,7 @@ async function run(mode) {
     await page.locator('.detail-source').waitFor();
     assert.equal(isSecret, true);
     assert.equal(saved.size, 3);
+    assert.equal(savedTitle, title);
     assert.equal(writes[0].route, '/');
     assert.equal(saved.get('long.sh').content, shellSource);
 
@@ -271,11 +281,23 @@ async function run(mode) {
     await editor.fill(editedShell);
     await page.getByRole('button', { name: 'sample.m', exact: true }).click();
     assert.equal(await page.getByRole('combobox', { name: '编程语言' }).inputValue(), 'MATLAB');
-    await renameFile(page, 'sample.m', 'renamed.m');
     await editor.fill('% updated MATLAB fixture');
+    const editedTitle = 'Updated Fixture Gist title';
+    await page.getByRole('button', { name: '修改标题：' + title, exact: true }).click();
+    await titleEdit.fill(editedTitle);
+    await editor.click();
+    await page.getByRole('heading', { name: editedTitle, exact: true }).waitFor();
+    const filename = await editFileName(page, 'sample.m', 'bad/name.m');
+    await page.getByRole('button', { name: '保存修改', exact: true }).click();
+    assert.equal(await filename.inputValue(), 'bad/name.m');
+    assert.equal(await filename.evaluate(control => control.validity.valid), false);
+    assert.equal(writes.length, 1);
+    await filename.press('Escape');
+    await editFileName(page, 'sample.m', 'renamed.m');
     await page.getByRole('button', { name: '保存修改', exact: true }).click();
     await page.getByRole('button', { name: '编辑', exact: true }).waitFor();
     assert.equal(writes[1].route, created);
+    assert.equal(savedTitle, editedTitle);
     assert.equal(saved.get('renamed.m').content, '% updated MATLAB fixture');
     assert(!saved.has('sample.m'));
     assert.equal(saved.get('README.md').content, markdownSource);
@@ -356,7 +378,7 @@ async function run(mode) {
     assert.equal(library.url(), origin + '/');
     assert.equal(external.url(), 'https://other.test/');
     assert.deepEqual(errors, []);
-    console.log(`PASS ${mode}: library, search, 52 languages, word wrap and source fidelity, previews, draft confirmations, publish/delete with cancellation and retry, launcher and routing.`);
+    console.log(`PASS ${mode}: library, search, 52 languages, word wrap and source fidelity, previews, inline renaming, draft confirmations, publish/delete with cancellation and retry, launcher and routing.`);
   } finally {
     await browser?.close();
     fixture?.close();
@@ -364,11 +386,11 @@ async function run(mode) {
   }
 }
 
-async function renameFile(page, current, next) {
+async function editFileName(page, current, next) {
   await page.getByRole('button', { name: current, exact: true }).press('F2');
   const name = page.getByRole('textbox', { name: '修改文件名', exact: true });
   await name.fill(next);
-  await name.press('Enter');
+  return name;
 }
 
 async function installUserscript(page, id) {

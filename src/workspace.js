@@ -981,7 +981,8 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
 
   function isDirty() {
     if (!state.draft) return false;
-    return JSON.stringify(state.draft) !== state.draftStart;
+    return JSON.stringify(state.draft) !== state.draftStart ||
+      [...main.querySelectorAll('input.inline-filename')].some(edit => edit.value !== edit.defaultValue);
   }
 
   function leaveDraft(action) {
@@ -3236,12 +3237,18 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     }
   }
 
+  function finishInlineRenames(scope) {
+    const active = shadow.activeElement;
+    if (active?.matches('input.inline-filename') && scope.contains(active)) active.blur();
+    return scope.querySelector('input.inline-filename:invalid')?.reportValidity() ?? true;
+  }
+
   function inlineRename(trigger, { label, value, commit, placeholder = '', stem = false, click = false }) {
     function start() {
       if (trigger.disabled || trigger.hidden) return;
       const edit = element('input', 'inline-filename');
       edit.type = 'text';
-      edit.value = value();
+      edit.defaultValue = value();
       edit.placeholder = placeholder;
       edit.spellcheck = false;
       edit.autocomplete = 'off';
@@ -3249,28 +3256,41 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       trigger.after(edit);
       trigger.hidden = true;
       let finished = false;
+      let composing = false;
       const finish = () => {
         if (finished) return;
         finished = true;
         trigger.hidden = false;
         edit.remove();
       };
-      edit.addEventListener('blur', () => queueMicrotask(finish), { once: true });
-      edit.addEventListener('input', () => edit.setCustomValidity(''));
-      edit.addEventListener('keydown', event => {
-        if (event.isComposing || !['Enter', 'Escape'].includes(event.key)) return;
-        event.preventDefault();
-        event.stopPropagation();
-        if (event.key === 'Enter') {
-          try {
-            commit(edit.value.trim());
-          } catch (error) {
-            edit.setCustomValidity(error.message);
-            edit.reportValidity();
-            return;
-          }
+      function apply() {
+        try {
+          if (edit.value !== edit.defaultValue) commit(edit.value.trim());
+        } catch (error) {
+          edit.setCustomValidity(error.message);
+          return false;
         }
         finish();
+        return true;
+      }
+      edit.addEventListener('blur', () => {
+        if (!finished && !apply()) inform(edit.validationMessage);
+      });
+      edit.addEventListener('pointerleave', event => {
+        if (event.pointerType === 'mouse' && !event.buttons && !composing && edit.value !== edit.defaultValue) edit.blur();
+      });
+      edit.addEventListener('compositionstart', () => { composing = true; });
+      edit.addEventListener('compositionend', () => { composing = false; });
+      edit.addEventListener('input', () => edit.setCustomValidity(''));
+      edit.addEventListener('keydown', event => {
+        if (composing || event.isComposing || !['Enter', 'Escape'].includes(event.key)) return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (event.key === 'Enter' && !apply()) {
+          edit.reportValidity();
+          return;
+        }
+        if (event.key === 'Escape') finish();
         trigger.focus({ preventScroll: true });
       });
       edit.focus();
@@ -3497,7 +3517,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     const titleButton = element('button', 'rename-title');
     const titleText = element('span');
     titleButton.type = 'button';
-    titleButton.title = '修改标题，回车确认';
+    titleButton.title = '修改标题，移开鼠标或离开输入框确认';
     titleButton.setAttribute('aria-keyshortcuts', 'F2');
     titleButton.append(titleText, icon('edit'));
     heading.append(titleButton);
@@ -3555,7 +3575,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
         wrapper.classList.toggle('active', active);
         tab.setAttribute('aria-pressed', String(active));
         setFileTabName(tab, file.name);
-        tab.title = file.name + '\n双击修改文件名，回车保存';
+        tab.title = file.name + '\n双击修改文件名，移开鼠标或离开输入框确认';
         const remove = wrapper.querySelector('.draft-tab-remove');
         if (remove) remove.setAttribute('aria-label', '删除文件 ' + file.name);
       });
@@ -3589,6 +3609,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     }
 
     function addFile() {
+      if (!finishInlineRenames(tabs)) return;
       const stems = new Set(draft.files.map(file => splitFilename(file.name).stem));
       let name;
       do { name = numberedFilename(state.nextDraftFileNumber++); }
@@ -3602,7 +3623,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     }
 
     function removeFile(file) {
-      if (draft.files.length === 1) return;
+      if (draft.files.length === 1 || !finishInlineRenames(tabs)) return;
       if (file.content || file.originalName) {
         confirmAction({
           title: '从草稿移除文件？',
@@ -3868,7 +3889,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
 
   async function submitDraft() {
     const draft = state.draft;
-    if (!draft || state.saving) return;
+    if (!draft || state.saving || !finishInlineRenames(main)) return;
     let files;
     let description;
     try {
