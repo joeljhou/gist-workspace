@@ -641,12 +641,12 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
   }
 
   function wordWrapButton(editor, updateEditor) {
-    const toggle = button('自动换行', async () => {
+    const toggle = button('换行', async () => {
       setWordWrap(!state.wordWrap);
       try {
         await platform.writeSetting(wordWrapSetting, state.wordWrap);
       } catch {
-        inform('无法保存自动换行偏好');
+        inform('无法保存换行设置');
       }
     }, 'btn ghost');
     syncWordWrap = () => {

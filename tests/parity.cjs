@@ -177,7 +177,7 @@ async function run(mode) {
     await titleEdit.fill(title);
     await editor.hover();
     await page.getByRole('heading', { name: title, exact: true }).waitFor();
-    const wrap = page.getByRole('button', { name: '自动换行', exact: true });
+    const wrap = page.getByRole('button', { name: '换行', exact: true });
     const shellCommand = `printf '%s\\n' ${"'alpha beta delta'\t".repeat(80)}'${'x'.repeat(1700)}'`;
     const shellSource = `${shellCommand}\n# next logical line\n`;
     const markdownSource = '# Fixture Markdown\n\n```bash\n' + shellCommand + '\n```';
@@ -258,7 +258,7 @@ async function run(mode) {
     await ball.click();
     await shellTab.click();
     const detailSource = page.locator('.detail-source');
-    await page.getByRole('button', { name: '自动换行', exact: true, pressed: false }).waitFor();
+    await page.getByRole('button', { name: '换行', exact: true, pressed: false }).waitFor();
     assert.equal(await overflows(detailSource), true);
     await wrap.click();
     assert.equal(await overflows(detailSource), false);
