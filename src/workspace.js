@@ -541,8 +541,11 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
 .comment-heading,.share-heading{display:flex;justify-content:space-between;align-items:center;gap:8px}
 .comment{border-top:1px solid var(--line);margin-top:10px;padding-top:12px}
 .comment .inline{flex-wrap:wrap}
-.comment-form{display:grid;justify-items:end;gap:8px;margin-top:12px}
+.comment-form{display:grid;gap:8px;margin-top:12px}
 .comment-form textarea{display:block;width:100%;min-height:100px;resize:vertical;padding:9px 12px}
+.comment-controls{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+.comment-controls>.primary{margin-left:auto}
+.comment .rendered-md img{max-width:100%;height:auto;vertical-align:middle}
 .rendered-md{padding:16px 20px;line-height:1.7;overflow:auto;overflow-wrap:anywhere}
 .rendered-md > :first-child{margin-top:0}
 .rendered-md > :last-child{margin-bottom:0}
@@ -2539,7 +2542,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     state.selection = selection;
     if (!sameDetail) {
       state.markdownView = false;
-      state.commentDraft = '';
+      state.commentDraft = { body: '', uploading: false, status: '' };
     }
     state.detail = { path, pending: true, openInEditor: edit };
     state.view = 'detail';
@@ -2620,7 +2623,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     try {
       await postNativeForm(form, values);
       if (state.detail === item) {
-        if (values?.['comment[body]']) state.commentDraft = '';
+        if (values?.['comment[body]']) state.commentDraft = { body: '', uploading: false, status: '' };
         await openDetail(item.path, null, { selection });
         if (verify && !verify(state.detail)) throw new Error('GitHub 返回的状态未更新，请到原始 Gist 确认。');
       }
@@ -2937,7 +2940,26 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     renderDetailFile(editor, item);
   }
 
-  function trustedMarkup(raw) {
+  function githubAttachmentUrl(value) {
+    const url = new URL(value || '', location.origin);
+    return ['https://gist.github.com', 'https://github.com'].includes(url.origin) &&
+      !url.username && !url.password && /^\/user-attachments\/assets\/[\w-]+$/.test(url.pathname) ? url : null;
+  }
+
+  function commentImageUrl(value) {
+    try {
+      const url = new URL(value || '', location.origin);
+      const imageOrigins = ['https://camo.githubusercontent.com', 'https://media.githubusercontent.com',
+        'https://private-user-images.githubusercontent.com', 'https://secured-user-images.githubusercontent.com',
+        'https://user-images.githubusercontent.com', 'https://raw.githubusercontent.com'];
+      if (imageOrigins.includes(url.origin) && !url.username && !url.password) return url;
+      return githubAttachmentUrl(value);
+    } catch {
+      return null;
+    }
+  }
+
+  function trustedMarkup(raw, commentImages = false) {
     const safe = new Set(['A','B','BLOCKQUOTE','BR','CODE','DEL','DETAILS','DIV','EM','H1','H2','H3','H4','H5','H6','HR','I','KBD','LI','OL','P','PRE','S','SPAN','STRONG','SUB','SUMMARY','SUP','TABLE','TBODY','TD','TH','THEAD','TR','UL']);
     const sink = element('div', 'rendered-md');
     let codeBudget = sourceTextLimit;
@@ -2945,7 +2967,23 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       for (const child of from.childNodes) {
         if (child.nodeType === Node.TEXT_NODE) { to.append(child.textContent); continue; }
         if (child.nodeType !== Node.ELEMENT_NODE || ['IFRAME','SCRIPT','STYLE','SVG'].includes(child.tagName)) continue;
-        if (child.tagName === 'IMG') { if (child.alt) to.append(child.alt); continue; }
+        if (child.tagName === 'IMG') {
+          const src = commentImages && commentImageUrl(child.getAttribute('src'));
+          if (src) {
+            const img = element('img');
+            img.alt = child.alt;
+            img.loading = src.hostname === 'private-user-images.githubusercontent.com' ? 'eager' : 'lazy';
+            img.decoding = 'async';
+            img.referrerPolicy = 'no-referrer';
+            for (const dimension of ['width', 'height']) {
+              const size = child.getAttribute(dimension);
+              if (/^[1-9]\d{0,4}$/.test(size)) img.setAttribute(dimension, size);
+            }
+            img.src = src.href;
+            to.append(img);
+          } else if (child.alt) to.append(child.alt);
+          continue;
+        }
         if (child.tagName === 'INPUT' && child.type === 'checkbox') { to.append(child.checked ? '☑ ' : '☐ '); continue; }
         if (!safe.has(child.tagName)) { copyNodes(child, to); continue; }
         const node = element(child.tagName.toLowerCase());
@@ -3001,6 +3039,179 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     return trustedMarkup(new DOMParser().parseFromString(html, 'text/html').body);
   }
 
+  function commentUploadSettings(form) {
+    const attachment = form.querySelector('file-attachment[data-upload-policy-url]');
+    const policy = sameSiteOrNull(attachment?.dataset.uploadPolicyUrl);
+    const token = attachment?.querySelector('.js-data-upload-policy-url-csrf')?.value;
+    if (policy?.pathname !== '/upload/policies/assets' || !token) return null;
+    const { subjectType, subjectParam, uploadRepositoryId, uploadContainerType, uploadContainerId } = attachment.dataset;
+    return {
+      policy,
+      accept: attachment.querySelector('input[type=file]')?.accept || '',
+      fields: { authenticity_token: token, subject_type: subjectType, subject: subjectParam,
+        repository_id: uploadRepositoryId, upload_container_type: uploadContainerType, upload_container_id: uploadContainerId },
+    };
+  }
+
+  function githubUploadUrl(value) {
+    const url = new URL(value, location.origin);
+    if (value && !url.username && !url.password && [location.origin, 'https://uploads.github.com',
+      'https://github-production-user-asset-6210df.s3.amazonaws.com', 'https://github-cloud.s3.amazonaws.com'].includes(url.origin)) return url;
+    throw new Error('GitHub 未返回有效的附件上传地址。');
+  }
+
+  async function uploadCommentAttachment(settings, file) {
+    const headers = { Accept: 'application/json', 'X-Requested-With': 'XMLHttpRequest' };
+    const nonce = document.querySelector('meta[name="fetch-nonce"]')?.content;
+    const version = document.querySelector('meta[name="release"]')?.content;
+    if (nonce) headers['X-Fetch-Nonce'] = nonce;
+    if (version) headers['X-GitHub-Client-Version'] = version;
+    const body = new FormData();
+    body.set('name', file.name);
+    body.set('size', String(file.size));
+    body.set('content_type', file.type);
+    for (const [key, value] of Object.entries(settings.fields)) if (value) body.set(key, value);
+    const response = await fetch(settings.policy, { method: 'POST', headers, body, redirect: 'error', signal: AbortSignal.timeout(20000) });
+    if (!response.ok) throw new Error('GitHub 拒绝了附件上传（HTTP ' + response.status + '）。');
+    const policy = await response.json();
+
+    const upload = new FormData();
+    if (policy.same_origin && policy.upload_authenticity_token) upload.set('authenticity_token', policy.upload_authenticity_token);
+    for (const [key, value] of Object.entries(policy.form || {})) if (value) upload.set(key, value);
+    upload.set('file', file);
+    const uploaded = await fetch(githubUploadUrl(policy.upload_url), {
+      method: 'POST', headers: policy.header, body: upload, redirect: 'error', signal: AbortSignal.timeout(120000),
+    });
+    if (uploaded.status !== 204 && uploaded.status !== 201) throw new Error('附件上传失败（HTTP ' + uploaded.status + '）。');
+    const asset = uploaded.status === 201 ? await uploaded.json() : null;
+    const href = githubAttachmentUrl(asset?.href || policy.asset?.href);
+    if (!href) throw new Error('GitHub 未返回有效的附件地址。');
+
+    if (policy.asset_upload_url && policy.asset_upload_authenticity_token) {
+      const complete = new FormData();
+      complete.set('authenticity_token', policy.asset_upload_authenticity_token);
+      for (const name of ['X-Digest-Sha256', 'X-Digest-Sha256-Hmac']) {
+        const digest = uploaded.headers.get(name);
+        if (digest) headers[name] = digest;
+      }
+      const result = await fetch(githubUploadUrl(policy.asset_upload_url), {
+        method: 'PUT', headers, body: complete, redirect: 'error', signal: AbortSignal.timeout(20000),
+      });
+      if (!result.ok) throw new Error('GitHub 未确认附件上传（HTTP ' + result.status + '）。');
+    }
+    const label = file.name.replace(/[\[\]\\]/g, '\\$&');
+    const image = file.type.startsWith('image/') || /\.(?:gif|jpe?g|png|svg|webp)$/i.test(file.name);
+    return (image ? '!' : '') + '[' + label + '](' + href.href + ')';
+  }
+
+  function commentComposer(item) {
+    const draft = state.commentDraft;
+    const form = element('form', 'comment-form');
+    const area = element('textarea');
+    area.placeholder = '发表评论，支持 Markdown';
+    area.setAttribute('aria-label', '评论内容');
+    const controls = element('div', 'comment-controls');
+    const send = element('button', 'btn primary', '发表评论');
+    send.type = 'submit';
+    const settings = commentUploadSettings(item.actions.comment);
+    const status = element('span', 'hint');
+    status.setAttribute('role', 'status');
+    const picker = element('input');
+    picker.type = 'file';
+    picker.multiple = true;
+    picker.hidden = true;
+    const choose = button('添加附件', () => picker.click(), 'btn ghost');
+
+    function update() {
+      if (area.value !== draft.body) area.value = draft.body;
+      send.disabled = !draft.body.trim() || area.readOnly || draft.uploading;
+      choose.disabled = area.readOnly || draft.uploading;
+      status.textContent = draft.status || '粘贴或拖入图片即可上传';
+    }
+
+    async function attach(files) {
+      if (!files.length || draft.uploading || area.readOnly) return;
+      const original = draft.body;
+      const start = area.selectionStart;
+      const end = area.selectionEnd;
+      draft.uploading = true;
+      draft.status = '正在上传附件…';
+      draft.update();
+      const links = [];
+      const errors = [];
+      for (const file of files) {
+        try { links.push(await uploadCommentAttachment(settings, file)); }
+        catch (error) { errors.push(error.message); }
+      }
+      const changed = draft.body !== original;
+      let caret;
+      if (links.length) {
+        const before = draft.body.slice(0, changed ? draft.body.length : start);
+        const after = changed ? '' : draft.body.slice(end);
+        const lead = before && !before.endsWith('\n') ? '\n' : '';
+        const added = lead + links.join('\n') + '\n';
+        draft.body = before + added + after;
+        caret = before.length + added.length;
+      }
+      draft.uploading = false;
+      const success = links.length ? '已添加 ' + links.length + ' 个附件。' : '';
+      draft.status = errors.length ? success + errors.length + ' 个附件上传失败。' + errors[0] : success;
+      draft.update();
+      if (caret !== undefined && area.isConnected && shadow.activeElement === area) area.setSelectionRange(caret, caret);
+    }
+
+    if (settings) {
+      picker.accept = settings.accept;
+      picker.addEventListener('change', () => {
+        void attach([...picker.files]);
+        picker.value = '';
+      });
+      area.addEventListener('paste', event => {
+        const files = [...(event.clipboardData?.files || [])];
+        if (!files.length) return;
+        event.preventDefault();
+        void attach(files);
+      });
+      form.addEventListener('dragover', event => {
+        if (event.dataTransfer?.types.includes('Files')) event.preventDefault();
+      });
+      form.addEventListener('drop', event => {
+        const files = [...(event.dataTransfer?.files || [])];
+        if (!files.length) return;
+        event.preventDefault();
+        void attach(files);
+      });
+      controls.append(picker, choose, status);
+    }
+    controls.append(send);
+    area.addEventListener('input', () => {
+      draft.body = area.value;
+      update();
+    });
+    form.append(area, controls);
+    form.addEventListener('submit', async event => {
+      event.preventDefault();
+      if (!draft.body.trim() || state.actionPending || draft.uploading) return;
+      area.readOnly = true;
+      send.textContent = '正在发表…';
+      update();
+      await runAction(item, item.actions.comment, {
+        values: { 'comment[body]': draft.body },
+        message: '评论已发表',
+        verify: next => next.comments && next.comments.length > item.comments.length,
+      });
+      if (form.isConnected) {
+        area.readOnly = false;
+        send.textContent = '发表评论';
+        update();
+      }
+      shadow.getElementById('gist-comments')?.scrollIntoView();
+    });
+    draft.update = update;
+    update();
+    return form;
+  }
+
   function renderComments(item) {
     if (!item.actions.comment && !item.comments.length) return null;
     const section = element('section', 'surface-panel gist-comments');
@@ -3017,43 +3228,10 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       user.append(avatar(comment.avatar, comment.author), element('strong', '', comment.author));
       if (comment.date) user.append(element('time', 'heading-meta', formatDateTime(comment.date)));
       if (comment.anchor) user.append(link('↗', item.path + '#' + comment.anchor, 'btn ghost'));
-      article.append(user, trustedMarkup(comment.body));
+      article.append(user, trustedMarkup(comment.body, true));
       section.append(article);
     }
-    if (item.actions.comment) {
-      const form = element('form', 'comment-form');
-      const area = element('textarea');
-      area.placeholder = '发表评论，支持 Markdown';
-      area.setAttribute('aria-label', '评论内容');
-      area.value = state.commentDraft || '';
-      const send = element('button', 'btn primary', '发表评论');
-      send.type = 'submit';
-      send.disabled = !area.value.trim();
-      area.addEventListener('input', () => {
-        state.commentDraft = area.value;
-        send.disabled = !area.value.trim() || area.readOnly;
-      });
-      form.append(area, send);
-      form.addEventListener('submit', async event => {
-        event.preventDefault();
-        if (!area.value.trim() || state.actionPending) return;
-        area.readOnly = true;
-        send.disabled = true;
-        send.textContent = '正在发表…';
-        await runAction(item, item.actions.comment, {
-          values: { 'comment[body]':area.value },
-          message: '评论已发表',
-          verify: next => next.comments && next.comments.length > item.comments.length,
-        });
-        if (form.isConnected) {
-          area.readOnly = false;
-          send.textContent = '发表评论';
-          send.disabled = !area.value.trim();
-        }
-        shadow.getElementById('gist-comments')?.scrollIntoView();
-      });
-      section.append(form);
-    }
+    if (item.actions.comment) section.append(commentComposer(item));
     return section;
   }
 

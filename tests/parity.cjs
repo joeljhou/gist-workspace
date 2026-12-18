@@ -13,6 +13,12 @@ const exhibit = '/fixture/10000';
 const created = '/fixture/20000';
 const other = '/other/30000';
 const dist = path.join(__dirname, '../dist');
+const storageHost = 'github-production-user-asset-6210df.s3.amazonaws.com';
+const imageHost = 'private-user-images.githubusercontent.com';
+const imagePath = '/user-attachments/assets/fixture-image';
+const imageUrl = origin + imagePath;
+const signedImage = `https://${imageHost}/fixture-image.png?jwt=fixture`;
+const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMw77gLAAKWAZ1IiRmPAAAAAElFTkSuQmCC', 'base64');
 const escape = value => String(value).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('"', '&quot;');
 const html = body => `<!doctype html><html><head><meta charset="utf-8"><meta name="user-login" content="fixture"><title>Fixture Gist</title></head><body>${body}</body></html>`;
 const mutationForm = (target, method) => `<form method="post" action="${target}">
@@ -32,6 +38,20 @@ const row = (target, filename, description, snippet, count = 1) => `<div class="
   <div class="gist-snippet-meta"><a href="${target}"><strong class="css-truncate-target">${escape(filename)}</strong></a>
   <span class="f6 color-fg-muted">${escape(description)}</span><a href="${target}"><svg class="octicon-code-square"></svg>${count} files</a></div>
   <div class="blob-code-inner">${escape(snippet)}</div></div>`;
+const commentForm = `<form method="post" action="${created}/comments">
+  <input type="hidden" name="authenticity_token" value="fixture-comment">
+  <file-attachment data-upload-policy-url="/upload/policies/assets" data-subject-type="Gist" data-subject-param="20000"
+    data-upload-container-type="gist" data-upload-container-id="42">
+    <input type="hidden" class="js-data-upload-policy-url-csrf" value="fixture-policy">
+    <input type="file" accept=".png" multiple>
+    <textarea name="comment[body]"></textarea>
+  </file-attachment></form>`;
+
+async function readForm(request) {
+  const chunks = [];
+  for await (const chunk of request) chunks.push(chunk);
+  return new Response(Buffer.concat(chunks), { headers: { 'Content-Type': request.headers['content-type'] } }).formData();
+}
 
 async function run(mode) {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), `gist-${mode}-test-`));
@@ -53,6 +73,8 @@ async function run(mode) {
     const keys = ['name', 'value', 'delete'];
     const writes = [];
     const mutations = [];
+    const comments = [];
+    const attachmentRequests = [];
     const keyPath = path.join(tmp, 'key.pem');
     const certPath = path.join(tmp, 'cert.pem');
     execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '2', '-subj', '/CN=Gist fixture',
@@ -65,6 +87,44 @@ async function run(mode) {
       const route = address.pathname;
       response.setHeader('Content-Type', 'text/html; charset=utf-8');
       if (request.headers.host === 'other.test') { response.end(html('<h1>Other site</h1>')); return; }
+      if (route === '/upload/policies/assets' && request.method === 'POST') {
+        const body = await readForm(request);
+        attachmentRequests.push(['policy', body.get('name'), body.get('content_type'), body.get('authenticity_token'),
+          body.get('subject_type'), body.get('subject'), body.get('upload_container_type'), body.get('upload_container_id')]);
+        if (body.get('name') === 'rejected.png') { response.writeHead(422).end(); return; }
+        response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({
+          upload_url: 'https://' + storageHost + '/fixture-upload', form: { policy: 'fixture-signed-policy' },
+          asset: { href: imageUrl }, asset_upload_url: origin + '/fixture-upload/complete',
+          asset_upload_authenticity_token: 'fixture-complete',
+        }));
+        return;
+      }
+      if (request.headers.host === storageHost && route === '/fixture-upload' && request.method === 'POST') {
+        const body = await readForm(request);
+        const file = body.get('file');
+        const bytes = Buffer.from(await file.arrayBuffer());
+        attachmentRequests.push(['upload', file.name, body.get('policy'), bytes.subarray(0, 8).equals(png.subarray(0, 8))]);
+        response.writeHead(204, { 'Access-Control-Allow-Origin': origin, 'Access-Control-Expose-Headers': 'X-Digest-Sha256, X-Digest-Sha256-Hmac',
+          'X-Digest-Sha256': 'digest', 'X-Digest-Sha256-Hmac': 'hmac' }).end();
+        return;
+      }
+      if (route === '/fixture-upload/complete' && request.method === 'PUT') {
+        const body = await readForm(request);
+        attachmentRequests.push(['complete', body.get('authenticity_token'), request.headers['x-digest-sha256'], request.headers['x-digest-sha256-hmac']]);
+        response.writeHead(204).end();
+        return;
+      }
+      if (request.headers.host === imageHost && route === '/fixture-image.png' && address.searchParams.get('jwt') === 'fixture') {
+        response.writeHead(200, { 'Content-Type': 'image/png' }).end(png);
+        return;
+      }
+      if (route === created + '/comments' && request.method === 'POST') {
+        const body = await readForm(request);
+        if (body.get('authenticity_token') !== 'fixture-comment') { response.writeHead(422).end(); return; }
+        comments.push(body.get('comment[body]'));
+        response.writeHead(303, { Location: created }).end();
+        return;
+      }
       if (request.method === 'POST' && ['/', created, created + '/make_public'].includes(route)) {
         let body = '';
         for await (const chunk of request) body += chunk;
@@ -118,7 +178,14 @@ async function run(mode) {
       else if (route === '/search') response.end(html('<h2>1 gist result</h2>' + row(other, 'public.py', 'Public result', 'print(42)')));
       else if (route === exhibit) response.end(article(exhibit, 'Language exhibit #Syntax', files, false));
       else if (route === exhibit + '/edit') response.end(form(exhibit, 'Language exhibit #Syntax', files));
-      else if (route === created && saved.size) response.end(article(created, savedTitle, [...saved.values()], isSecret, mutationForm(created, 'delete')));
+      else if (route === created && saved.size) {
+        const posted = comments.map((body, index) => `<div id="gistcomment-${index + 1}" class="js-comment-container">
+          <div class="comment-body">${body.split('\n').map(line => {
+            const image = /^!\[([^\]]+)\]\(([^)]+)\)$/.exec(line);
+            return image?.[2] === imageUrl ? `<a href="${signedImage}"><img src="${signedImage}" alt="${escape(image[1])}" width="1600" height="900"></a>` : escape(line);
+          }).join('<br>')}<img src="https://other.test/pixel" alt="external image"></div></div>`).join('');
+        response.end(article(created, savedTitle, [...saved.values()], isSecret, mutationForm(created, 'delete') + posted + commentForm));
+      }
       else if (route === created + '/edit' && saved.size) response.end(form(created, savedTitle, [...saved.values()], isSecret ? mutationForm(created + '/make_public', 'put') : ''));
       else if (route === other) response.end(article(other, 'Public result', publicFiles, false));
       else if (route === other + '/raw/public.py') response.writeHead(200, { 'Content-Type': 'text/plain' }).end('print(42)');
@@ -128,7 +195,7 @@ async function run(mode) {
     browser = await chromium.launchPersistentContext(path.join(tmp, 'profile'), {
       channel: 'chromium', headless: true, executablePath: process.env.GIST_CHROMIUM, viewport: { width: 1280, height: 800 },
       args: [`--load-extension=${extensionDir}`, `--disable-extensions-except=${extensionDir}`, '--no-proxy-server',
-        `--host-resolver-rules=MAP gist.github.com 127.0.0.1:${fixture.address().port}, MAP other.test 127.0.0.1:${fixture.address().port}, MAP * ~NOTFOUND`,
+        `--host-resolver-rules=MAP gist.github.com 127.0.0.1:${fixture.address().port}, MAP ${storageHost} 127.0.0.1:${fixture.address().port}, MAP ${imageHost} 127.0.0.1:${fixture.address().port}, MAP other.test 127.0.0.1:${fixture.address().port}, MAP * ~NOTFOUND`,
         `--ignore-certificate-errors-spki-list=${certificateHash}`],
     });
     browser.setDefaultTimeout(9000);
@@ -302,6 +369,42 @@ async function run(mode) {
     assert(!saved.has('sample.m'));
     assert.equal(saved.get('README.md').content, markdownSource);
     assert.equal(saved.get('long.sh').content, editedShell);
+
+    const comment = page.getByRole('textbox', { name: '评论内容' });
+    await comment.fill('Before\nAfter');
+    const [attachmentPicker] = await Promise.all([page.waitForEvent('filechooser'), page.getByRole('button', { name: '添加附件' }).click()]);
+    await attachmentPicker.setFiles({ name: 'rejected.png', mimeType: 'image/png', buffer: png });
+    await page.getByText('1 个附件上传失败。GitHub 拒绝了附件上传（HTTP 422）。', { exact: true }).waitFor();
+    assert.equal(await comment.inputValue(), 'Before\nAfter');
+    await page.evaluate(async bytes => {
+      const image = new Blob([new Uint8Array(bytes)], { type: 'image/png' });
+      await navigator.clipboard.write([new ClipboardItem({ 'image/png': image })]);
+    }, [...png]);
+    await comment.focus();
+    await comment.evaluate(area => area.setSelectionRange(7, 7));
+    await comment.press('ControlOrMeta+v');
+    await page.getByText('已添加 1 个附件。', { exact: true }).waitFor();
+    const pastedName = attachmentRequests[1][1];
+    assert.deepEqual(attachmentRequests, [
+      ['policy', 'rejected.png', 'image/png', 'fixture-policy', 'Gist', '20000', 'gist', '42'],
+      ['policy', pastedName, 'image/png', 'fixture-policy', 'Gist', '20000', 'gist', '42'],
+      ['upload', pastedName, 'fixture-signed-policy', true],
+      ['complete', 'fixture-complete', 'digest', 'hmac'],
+    ]);
+    const commentBody = `Before\n![${pastedName}](${imageUrl})\nAfter`;
+    assert.equal(await comment.inputValue(), commentBody);
+    await page.getByRole('button', { name: '发表评论', exact: true }).click();
+    const displayedImage = page.locator('.comment .rendered-md img');
+    await displayedImage.scrollIntoViewIfNeeded();
+    assert(await displayedImage.evaluate(async image => {
+      await image.decode();
+      return image.getBoundingClientRect().width <= image.closest('.rendered-md').clientWidth;
+    }));
+    assert.deepEqual(comments, [commentBody]);
+    assert.equal(await displayedImage.getAttribute('alt'), pastedName);
+    assert.equal(await displayedImage.getAttribute('src'), signedImage);
+    assert.equal(await comment.inputValue(), '');
+
     await page.getByRole('button', { name: '关闭 Gist 工作台', exact: true }).filter({ has: page.locator('img') }).hover();
     const settings = page.getByRole('button', { name: '控制面板', exact: true });
     await settings.click();
@@ -378,7 +481,7 @@ async function run(mode) {
     assert.equal(library.url(), origin + '/');
     assert.equal(external.url(), 'https://other.test/');
     assert.deepEqual(errors, []);
-    console.log(`PASS ${mode}: library, search, 52 languages, word wrap and source fidelity, previews, inline renaming, draft confirmations, publish/delete with cancellation and retry, launcher and routing.`);
+    console.log(`PASS ${mode}: library, search, 52 languages, word wrap and source fidelity, previews, inline renaming, comment image upload and rendering, draft confirmations, publish/delete with cancellation and retry, launcher and routing.`);
   } finally {
     await browser?.close();
     fixture?.close();
