@@ -583,7 +583,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
 .edit-surface:not(.highlighted) .edit-highlight{color:transparent}
 .edit-highlight .token{font-weight:inherit!important;font-style:normal!important}
 .edit-gutter{inset-inline-end:auto;width:var(--gutter);padding:10px 8px;border-right:1px solid var(--line);color:var(--subtle);text-align:right}
-.edit-surface.highlighted .editor-input,.edit-surface.highlighted .editor-input::selection{color:transparent}
+.edit-surface.highlighted .editor-input{color:transparent}
 .edit-preview{min-height:clamp(250px,42dvh,490px);max-height:65dvh;overflow:auto}
 .edit-controls{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-top:14px}
 .edit-controls>.actions{margin-left:auto}

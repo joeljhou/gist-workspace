@@ -193,6 +193,25 @@ async function run(mode) {
     assert.equal(await page.locator('.editor-footer span').last().textContent(), '3 行');
     const wideHeight = await lineHeight(wrappedLines.first());
     assert(wideHeight > 20);
+    await editor.scrollIntoViewIfNeeded();
+    const drag = await editor.evaluate(area => {
+      area.scrollTop = 0;
+      const box = area.getBoundingClientRect();
+      const { paddingLeft, paddingTop, lineHeight } = getComputedStyle(area);
+      const step = parseFloat(lineHeight);
+      return { x: box.left + parseFloat(paddingLeft) + 1, y: box.top + parseFloat(paddingTop) + step / 2, step };
+    });
+    await page.mouse.move(drag.x, drag.y);
+    await page.mouse.down();
+    await page.mouse.move(drag.x + 180, drag.y + drag.step * 2, { steps: 8 });
+    await page.mouse.up();
+    const selection = await editor.evaluate(area => ({
+      text: area.value.slice(area.selectionStart, area.selectionEnd),
+      foreground: getComputedStyle(area, '::selection').color,
+      codeForeground: getComputedStyle(area.parentElement.querySelector('.edit-highlight')).color,
+    }));
+    assert(selection.text.length > 100 && shellCommand.startsWith(selection.text), 'Mouse drag should select text across wrapped rows');
+    assert.equal(selection.foreground, selection.codeForeground, 'Selected characters should stay readable over the selection background');
     await page.setViewportSize({ width: 570, height: 800 });
     assert((await lineHeight(wrappedLines.first())) > wideHeight);
     assert.equal(await overflows(editor), false);
