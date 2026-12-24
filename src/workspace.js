@@ -297,6 +297,7 @@
   let publicSearch;
   let refineTimer;
   let libraryRenderFrame;
+  let mobileFiltersExpanded = false;
   const state = {
     open: false, view: 'library', items: [], next: null, loading: false, loaded: false,
     error: '', tag: '', query: '', publicQuery: '', detail: null, draft: null,
@@ -403,15 +404,7 @@ input[type=checkbox],input[type=radio]{accent-color:var(--lime)}
 .language-layout{display:grid;grid-template-columns:222px minmax(0,1fr);gap:16px;align-items:start}
 .language-panel{min-width:0;padding:12px;border:1px solid var(--line);border-radius:var(--radius);background:var(--surface)}
 .language-panel h2{padding:2px 4px 10px;font-size:14px}
-.language-panel-toggle{display:none}
-@media(max-width:550px){
-  .language-panel h2{display:none}
-  .language-panel-toggle{display:flex;width:100%;justify-content:space-between}
-  .language-panel-toggle[aria-expanded="true"]{margin-bottom:7px}
-  .language-panel-toggle[aria-expanded="true"] .ui-icon{transform:rotate(180deg)}
-  .language-panel-toggle[aria-expanded="false"]+.facet-panel-body{display:none}
-}
-@media(max-width:360px){.top .account-link{display:none}}
+.language-panel-toggle,.library-filter-toggle,.mobile-copy{display:none}
 .facet-menu,.card-menu,.file-format{position:relative}
 .disclosure{list-style:none}
 .disclosure::-webkit-details-marker{display:none}
@@ -457,7 +450,7 @@ input[type=checkbox],input[type=radio]{accent-color:var(--lime)}
 .pill,.tag-chip{display:inline-flex;align-items:center;max-width:100%;padding:3px 8px;border:1px solid var(--edge);border-radius:999px;background:var(--raised);color:var(--muted);font-size:11px;line-height:1.35;overflow-wrap:anywhere}
 .pill.language{color:#b2d5ee;background:#202c36;border-color:#3b5363}
 .pill.secret{color:var(--warning);background:#2e271b;border-color:#695335}
-.tag-chip{color:#c0d0b1;background:#242c21;border-color:#404e38}
+.tag-chip{--tag-bg:#242c21;--tag-line:#404e38;color:#c0d0b1;background:var(--tag-bg);border-color:var(--tag-line)}
 button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg);border-color:var(--accent-line);color:var(--lime)}
 .empty,.pending,.notice{padding:16px;border:1px solid var(--line);border-radius:var(--radius);background:var(--surface);color:var(--muted);overflow-wrap:anywhere}
 .empty{text-align:center;padding:26px 16px}
@@ -618,7 +611,160 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
 .toast{position:fixed;bottom:max(16px,env(safe-area-inset-bottom));right:16px;z-index:6;max-width:calc(100% - 32px);padding:9px 13px;border:1px solid var(--accent-line);border-radius:var(--control-radius);background:var(--accent-bg);color:var(--ink);box-shadow:0 8px 22px #0008;overflow-wrap:anywhere}
 @media(max-width:1000px){.grid{grid-template-columns:repeat(2,minmax(0,1fr))}.top{gap:12px}.language-layout{grid-template-columns:185px minmax(0,1fr);gap:12px}}
 @media(max-width:760px){:host{--nav-height:52px}.shell{width:calc(100% - 28px)}.top-wrap{padding-block:10px 7px}.top{width:calc(100% - 16px);gap:6px;padding-inline:8px}.nav-item{padding-inline:9px}.account-name,.brand{display:none}.content{padding-top:14px}.language-results .grid{grid-template-columns:minmax(0,1fr)}.editor-head{flex-wrap:wrap}.editor-head .tabs{flex-basis:100%}.editor-tools,.draft-tools{margin-left:auto}}
-@media(max-width:550px){:host{--control-height:40px}.shell{width:calc(100% - 20px)}.top .avatar{width:25px;height:25px}.top .workspace-mark{width:25px;height:25px}.top .actions{gap:1px}.top .btn.icon{width:34px}.grid,.language-layout,.form-grid{grid-template-columns:minmax(0,1fr)}.language-panel{padding:8px}.language-panel .facet-options{max-height:136px}.library-controls{width:100%}.library-controls select,.library-tag-search{max-width:100%}.page-heading{align-items:flex-start}.page-heading .btn{padding-inline:8px}.library-search-row{gap:6px}.library-search-row>.btn{padding-inline:8px}.detail-title,.editor-title{padding:11px 10px;gap:6px}.detail-heading{gap:5px}.window-dots{display:none}.tab,.draft-tab{max-width:180px}.editor-head{padding:5px}.file-format{width:150px}.edit-surface.numbered{--gutter:36px}.gist-comments{padding:12px}.rendered-md{padding:12px}.card-actions{gap:3px}}
+@media(max-width:550px){
+  :host{
+    --control-height:44px;
+    --nav-height:48px;
+    --radius:10px;
+    --control-radius:7px;
+    --gap:6px;
+    --mobile-pad:8px;
+    --mobile-section-gap:10px;
+    --mobile-gutter-start:max(8px,env(safe-area-inset-left));
+    --mobile-gutter-end:max(8px,env(safe-area-inset-right));
+    --mobile-text:13px;
+    --mobile-meta:12px;
+    --mobile-leading:1.4;
+    --mobile-input-size:16px;
+  }
+  dialog{
+    font-size:var(--mobile-text);
+    line-height:var(--mobile-leading);
+    -webkit-text-size-adjust:100%;
+    text-size-adjust:100%;
+    scroll-padding-top:calc(var(--nav-height) + 12px + env(safe-area-inset-top));
+  }
+  h1{font-size:20px;line-height:1.2}
+  h2{font-size:15px}
+  .heading-meta,.hint{font-size:var(--mobile-meta)}
+  .shell{width:auto;margin-inline:var(--mobile-gutter-start) var(--mobile-gutter-end)}
+  .content{padding-block:var(--mobile-section-gap) calc(24px + env(safe-area-inset-bottom))}
+  .top-wrap{padding-block:calc(4px + env(safe-area-inset-top)) 2px}
+  .top{gap:0;padding-inline:2px}
+  .top .identity,.top .account-link{display:grid;place-items:center;width:44px;height:44px}
+  .top:not(:has(.nav:empty)):has(.gw-launcher:not([hidden],[data-orbs-hidden])) .identity{display:none}
+  .top .avatar,.top .workspace-mark{width:23px;height:23px}
+  .top .actions,.nav{gap:0}
+  .nav{padding:0}
+  .nav-item{min-width:var(--control-height);padding:3px 4px;font-size:var(--mobile-meta);flex:none}
+  .nav-item:focus-visible{outline-offset:-2px}
+  .btn:not(.icon){padding-inline:8px}
+  .btn,.dropdown-option,.card-menu-actions .btn{font-size:var(--mobile-meta)}
+  .dropdown-option,.card-menu-actions .btn{min-height:var(--control-height)}
+  input:not([type=checkbox],[type=radio]),textarea:not(.editor-input),select{font-size:var(--mobile-input-size)}
+
+  .page-heading{align-items:center;gap:var(--gap);margin-bottom:var(--mobile-section-gap)}
+  .page-heading .heading-meta{margin-top:3px}
+  .library-search-row{margin-bottom:var(--gap)}
+  .search{min-height:var(--control-height);padding:0 0 0 var(--mobile-pad);gap:3px}
+  .search input:not([type=checkbox],[type=radio]){min-height:var(--control-height);padding-inline:2px}
+  .search-clear.btn{width:var(--control-height);flex:none}
+  .desktop-copy{display:none}
+  .mobile-copy{display:inline}
+  .headline{
+    display:grid;
+    grid-template-columns:minmax(0,1fr) auto;
+    gap:0 var(--gap);
+    margin-bottom:var(--gap);
+    padding:0 3px;
+  }
+  .library-heading{gap:4px}
+  .library-heading h2{
+    min-width:0;font-size:var(--mobile-text);overflow:hidden;
+    display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;
+  }
+  .library-heading .refresh-button{margin-inline-start:auto}
+  .library-filter-toggle{display:inline-flex}
+  .library-filter-toggle.is-filtered{color:var(--lime)}
+  .library-filter-toggle[aria-expanded="true"] .ui-icon,
+  .language-panel-toggle[aria-expanded="true"] .ui-icon{transform:rotate(180deg)}
+  .library-controls{
+    grid-column:1/-1;
+    display:grid;
+    grid-template-columns:repeat(2,minmax(0,1fr));
+    align-items:start;
+    padding:var(--mobile-pad) 4px;
+    border-top:1px solid var(--line);
+  }
+  .library-filter-toggle[aria-expanded="false"]+.library-controls{display:none}
+  .library-controls .dropdown-trigger,.library-tag-picker{width:100%}
+  .library-controls .facet-popover{inset-inline:0;width:100%;max-width:none}
+  .library-controls .reset-filters{justify-self:start}
+  .library-controls .language-panel{padding:0;border:0;background:none;position:relative}
+  .language-panel h2,.language-panel-toggle[aria-expanded="false"]+.facet-panel-body{display:none}
+  .language-panel-toggle{display:flex;width:100%;justify-content:space-between}
+  .language-panel.is-filtered>.language-panel-toggle{color:var(--lime)}
+  .language-panel .facet-panel-body{
+    position:absolute;z-index:4;inset-inline-start:0;top:calc(100% + 6px);
+    width:min(235px,72vw);padding:4px;border:1px solid var(--edge);
+    border-radius:var(--radius);background:var(--raised);box-shadow:0 12px 28px #0008;
+  }
+  .language-panel .facet-options{max-height:min(230px,38dvh)}
+  .grid,.language-layout,.form-grid{grid-template-columns:minmax(0,1fr);gap:var(--mobile-section-gap)}
+  .card{gap:var(--gap);padding:var(--mobile-pad)}
+  .card-header{gap:var(--gap)}
+  .card-header .avatar{width:26px;height:26px}
+  .card-header .flex-text{display:grid;align-content:center;min-height:var(--control-height);position:relative}
+  .card-title{line-height:1.25;white-space:normal;overflow-wrap:anywhere}
+  .card-title::before{content:"";position:absolute;inset:0}
+  .card-file,.card-meta time{line-height:1.35}
+  .preview{height:74px;padding-block:4px}
+  .preview .line{height:16px;line-height:16px}
+  .card-actions{gap:2px;padding-top:2px}
+  .card-stat{min-width:var(--control-height)}
+  .card-foot{row-gap:0}
+  .pill,.tag-chip{padding:2px 6px}
+  button.tag-chip{position:relative;isolation:isolate;min-height:var(--control-height);background:none;border-color:transparent}
+  button.tag-chip::before{
+    content:"";position:absolute;inset:9px -1px;z-index:-1;
+    border:1px solid var(--tag-line);border-radius:inherit;background:var(--tag-bg);
+  }
+  button.tag-chip:is(:hover,[aria-pressed="true"]){background:none;border-color:transparent}
+  button.tag-chip:is(:hover,[aria-pressed="true"])::before{border-color:var(--accent-line);background:var(--accent-bg)}
+  .empty,.pending,.notice{padding:var(--mobile-pad)}
+  .empty{padding-block:14px}
+  .pager{margin-top:var(--mobile-section-gap)}
+
+  .detail-nav{padding-bottom:var(--gap)}
+  .detail-title,.editor-title{padding:var(--mobile-pad);gap:var(--gap)}
+  .detail-heading{gap:var(--gap);flex-basis:100%}
+  .detail-heading h1{font-size:17px}
+  .editor-title .rename-title{min-height:var(--control-height)}
+  .window-dots{display:none}
+  .editor-head,.tabs{padding:3px;gap:3px}
+  .tab,.draft-tab{max-width:min(215px,65vw)}
+  .draft-tab .draft-tab-remove{--control-height:44px}
+  .draft-tab .tab{min-height:var(--control-height)}
+  .editor-tools,.draft-tools{margin-left:0;gap:3px}
+  .file-format{width:min(155px,100%)}
+  .edit-surface{--inset:8px;--edit-line-height:21px}
+  .edit-surface.numbered{--gutter:34px}
+  .editor-input,.edit-highlight.source,.edit-gutter{font-size:var(--mobile-input-size);line-height:var(--edit-line-height)}
+  .edit-line{min-height:var(--edit-line-height)}
+  .editor-input,.edit-preview{min-height:clamp(176px,34dvh,300px)}
+  .source.detail-source{--line-step:18px;min-height:106px;padding-block:6px;font-size:12px}
+  .source.detail-source .line>.number{margin-right:6px}
+  .detail-editor .rendered-md{min-height:106px}
+  .editor-footer,.editor-notice{padding:4px var(--mobile-pad)}
+  .detail-foot{padding-block:var(--gap);gap:var(--gap)}
+  .detail-foot .account-link{min-height:var(--control-height)}
+  .detail-foot .avatar{width:24px;height:24px}
+  .action-rail{gap:3px}
+  .gist-comments,.draft-settings,.edit-controls{margin-top:var(--mobile-section-gap)}
+  .gist-comments,.rendered-md,.draft-settings .form-grid{padding:var(--mobile-pad)}
+  .rendered-md{line-height:1.55}
+  .rendered-md img{max-width:100%;height:auto}
+  .draft-settings summary{padding-inline:var(--mobile-pad)}
+  .visibility-segment{min-height:var(--control-height)}
+  .tag-entry input:not([type=checkbox],[type=radio]){min-height:var(--control-height)}
+  :is(.share-dialog,.confirm-dialog){padding:var(--mobile-section-gap)}
+  .share-dialog:has(#share-type[open]){overflow:auto}
+  .share-controls #share-type .dropdown-panel{position:static;margin-top:4px}
+  .share-controls{margin-block:var(--mobile-pad)}
+  .share-value input{font-size:var(--mobile-input-size)}
+  .confirm-dialog .actions{margin-top:var(--mobile-section-gap)}
+  .toast{right:var(--mobile-gutter-end);bottom:calc(4px + env(safe-area-inset-bottom))}
+}
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}}
 `;
 
@@ -748,6 +894,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     return img;
   }
 
+  const compactLayout = matchMedia('(max-width: 550px)');
   const style = new CSSStyleSheet();
   style.replaceSync(styles);
   shadow.adoptedStyleSheets = [style];
@@ -871,6 +1018,26 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
   }
 
   let restoreTabIdentity;
+  let workspaceViewport;
+
+  function placeWorkspaceLauncher() {
+    const launcher = workspaceLauncher.element;
+    launcher.toggleAttribute('data-inline', compactLayout.matches);
+    (compactLayout.matches ? topActions : dialog).append(launcher);
+  }
+
+  function placeLibraryLanguage() {
+    const panel = main.querySelector('.language-panel');
+    if (!panel) return;
+    const destination = main.querySelector(compactLayout.matches ? '.library-controls' : '.language-layout');
+    if (panel.parentElement !== destination) destination.prepend(panel);
+  }
+
+  compactLayout.addEventListener('change', () => {
+    if (!state.open) return;
+    placeWorkspaceLauncher();
+    placeLibraryLanguage();
+  });
 
   function showWorkspaceTabIdentity() {
     const head = document.head;
@@ -935,8 +1102,14 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     }
     state.open = true;
     rememberWorkspaceEntry(destination);
+    if (!document.head.querySelector('meta[name="viewport" i]')) {
+      workspaceViewport = element('meta');
+      workspaceViewport.name = 'viewport';
+      workspaceViewport.content = 'width=device-width, initial-scale=1, viewport-fit=cover';
+      document.head.append(workspaceViewport);
+    }
     workspaceLauncher.setOpen(true);
-    dialog.append(workspaceLauncher.element);
+    placeWorkspaceLauncher();
     dialog.showModal();
     restoreTabIdentity = showWorkspaceTabIdentity();
     if (login && destination === 'library') setScope('language');
@@ -1031,6 +1204,9 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     restoreTabIdentity?.();
     restoreTabIdentity = undefined;
     dialog.close();
+    workspaceViewport?.remove();
+    workspaceViewport = undefined;
+    workspaceLauncher.element.removeAttribute('data-inline');
     shadow.append(workspaceLauncher.element);
     workspaceLauncher.setOpen(false);
     notifyWorkspaceState();
@@ -1048,6 +1224,10 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     const path = event.composedPath();
     for (const menu of main.querySelectorAll('.pop-disclosure[open]')) {
       if (!path.includes(menu)) menu.open = false;
+    }
+    const language = main.querySelector('.language-panel');
+    if (compactLayout.matches && language && !path.includes(language)) {
+      language.querySelector('.language-panel-toggle').setAttribute('aria-expanded', 'false');
     }
   });
 
@@ -1344,6 +1524,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
   function openScope(scope, query, sort) {
     const changed = scope !== state.scope;
     if (changed) {
+      mobileFiltersExpanded = false;
       stopPublicSearch();
       Object.assign(state, {
         scope, query: '', publicQuery: '',
@@ -1363,7 +1544,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
   }
 
   function renderTop() {
-    if (!topActions.childElementCount) {
+    if (!workspaceClose.isConnected) {
       if (login) {
         const create = button('创建', () => leaveDraft(() => newGist()), 'nav-item');
         const library = button('代码库', () => setScope('language'), 'nav-item');
@@ -1374,9 +1555,10 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
         account.setAttribute('aria-label', '打开 GitHub Gist 个人页');
         account.title = '@' + login;
         account.append(avatar(), element('span', 'account-name', '@' + login));
-        topActions.append(account);
+        topActions.prepend(account);
       }
-      topActions.append(workspaceClose);
+      const inlineLauncher = topActions.querySelector('.gw-launcher');
+      topActions.insertBefore(workspaceClose, inlineLauncher);
     }
     const active = state.view === 'edit' ? (state.draft?.path ? '' : 'create') : state.scope;
     [...nav.children].forEach((control, index) => {
@@ -1416,7 +1598,11 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       state.scope === 'starred' ? '查找你收藏过的代码片段、文档和提示词。' : '查找和管理你创建的代码片段、文档和提示词。';
     const pageHeader = element('div', 'page-heading');
     const caption = element('div');
-    caption.append(element('h1', '', pageTitle), element('p', 'heading-meta', intro));
+    const description = element('p', 'heading-meta');
+    if (byLanguage) description.append(element('span', 'desktop-copy', intro),
+      element('span', 'mobile-copy', '按语言浏览我的 Gist，也可以搜索公开 Gist。'));
+    else description.textContent = intro;
+    caption.append(element('h1', '', pageTitle), description);
     pageHeader.append(caption);
     const header = element('div', 'headline');
     const heading = element('div', 'library-heading');
@@ -1427,13 +1613,29 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     heading.append(title, summary);
 
     const controls = element('div', 'library-controls');
+    controls.id = 'library-controls';
+    const filterToggle = button('', () => {
+      mobileFiltersExpanded = !mobileFiltersExpanded;
+      filterToggle.setAttribute('aria-expanded', String(mobileFiltersExpanded));
+    }, 'btn dropdown-trigger library-filter-toggle');
+    filterToggle.setAttribute('aria-controls', controls.id);
+    filterToggle.setAttribute('aria-expanded', String(mobileFiltersExpanded));
+    filterToggle.append(element('span', '', '筛选'), icon('down'));
+    controls.addEventListener('keydown', event => {
+      if (event.key !== 'Escape' || !compactLayout.matches || !mobileFiltersExpanded) return;
+      event.preventDefault();
+      event.stopPropagation();
+      mobileFiltersExpanded = false;
+      filterToggle.setAttribute('aria-expanded', 'false');
+      filterToggle.focus({ preventScroll: true });
+    });
     const search = element('div', 'search');
     search.setAttribute('role', 'search');
     const query = element('input');
     query.type = 'search';
     query.id = 'library-query';
     query.value = state.query;
-    const discover = button('搜索公开 Gist', () => {
+    const discover = button('', () => {
       const text = query.value.trim();
       if (!text) return;
       const alreadySearching = usingPublicSearch();
@@ -1450,6 +1652,8 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       shadow.getElementById('library-query').focus({ preventScroll: true });
     }, 'btn');
     discover.id = 'discover-gist';
+    discover.setAttribute('aria-label', '搜索公开 Gist');
+    discover.append(element('span', 'desktop-copy', '搜索公开 Gist'), element('span', 'mobile-copy', '公开搜索'));
     discover.title = '用当前关键词搜索 GitHub 的公开 Gist';
     function updateQuery() {
       if (query.value === state.query) return;
@@ -1526,7 +1730,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       if (current) pageHeader.append(button('此页 Gist', () => openDetail(current[0])));
     }
     heading.append(refresh);
-    header.append(heading, controls);
+    header.append(heading, filterToggle, controls);
     const results = element('div');
     results.id = 'library-results';
     const searchRow = element('div', 'library-search-row');
@@ -1539,6 +1743,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       content.append(header, results);
       shell.append(language, content);
       main.append(shell);
+      placeLibraryLanguage();
     } else {
       main.append(header, results);
     }
@@ -1776,6 +1981,13 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       toggle.setAttribute('aria-expanded', 'false');
       toggle.append(element('span', '', '编程语言'), icon('down'));
       panel.append(toggle);
+      panel.addEventListener('keydown', event => {
+        if (event.key !== 'Escape' || !compactLayout.matches || toggle.getAttribute('aria-expanded') !== 'true') return;
+        event.preventDefault();
+        event.stopPropagation();
+        toggle.setAttribute('aria-expanded', 'false');
+        toggle.focus({ preventScroll: true });
+      });
     }
     panel.append(body);
     return panel;
@@ -1856,6 +2068,10 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     query.placeholder = remote ? '在结果中搜索' : '搜索标题、文件名、语言或标签';
     query.setAttribute('aria-label', remote ? '在结果中搜索' : '搜索 Gist');
     shadow.getElementById('library-reset-filters').hidden = !state.tag && !state.languages.length && visibility === 'all';
+    const filterToggle = main.querySelector('.library-filter-toggle');
+    const selectedFilters = state.languages.length + Number(Boolean(state.tag)) + Number(visibility !== 'all');
+    filterToggle.firstElementChild.textContent = selectedFilters ? '筛选 · ' + selectedFilters : '筛选';
+    filterToggle.classList.toggle('is-filtered', selectedFilters > 0);
     const discover = shadow.getElementById('discover-gist');
     if (discover) {
       const keyword = state.query.trim();
@@ -2020,7 +2236,8 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
         search.value = state.tag ? '#' + tag : '';
         renderLibraryResults();
         void refinePublicResults();
-        search.focus({ preventScroll: true });
+        const toggle = main.querySelector('.library-filter-toggle');
+        (compactLayout.matches && !mobileFiltersExpanded ? toggle : search).focus({ preventScroll: true });
       }, 'tag-chip');
       chip.setAttribute('aria-pressed', String(state.tag === key));
       tags.append(chip);

@@ -95,6 +95,47 @@
 .gw-visibility[aria-checked="false"] .gw-toggle-track{justify-content:flex-start;background:#8c8c8c}
 .gw-panel p{margin:0;color:#666;font-size:12px}
 @media(max-height:160px){.gw-launcher:not([data-dragging]){top:clamp(0px,var(--gw-top,50dvh),calc(100dvh - 36px))}.gw-launcher .gw-create{top:0;right:51px}.gw-launcher .gw-settings{top:0;right:97px}.gw-launcher::before{inset:0 0 0 -92px}}
+@media(max-width:550px){
+  .gw-launcher{
+    --gw-orb-size:44px;
+    right:env(safe-area-inset-right);width:var(--gw-orb-size);height:var(--gw-orb-size);
+    -webkit-text-size-adjust:100%;text-size-adjust:100%;
+  }
+  .gw-launcher .gw-orb{isolation:isolate;background:transparent;box-shadow:none}
+  .gw-launcher .gw-orb::before{
+    content:"";position:absolute;inset:8px;z-index:-1;border-radius:50%;
+    background:#fff;box-shadow:var(--gw-orb-shadow);pointer-events:none;
+  }
+  .gw-launcher:not([data-dragging],[data-inline]) .gw-main{padding:0 0 0 10px}
+  .gw-launcher:not([data-dragging],[data-inline]) .gw-main::before{inset-inline:14px 0;border-radius:24px 0 0 24px}
+  .gw-launcher .gw-main img{width:20px;height:20px}
+  .gw-launcher .gw-icon-fallback{font-size:13px}
+  .gw-launcher .gw-active-mark{width:8px;height:8px;right:8px;bottom:8px}
+  .gw-launcher:not([data-dragging],[data-inline]) .gw-active-mark{right:2px}
+  .gw-launcher .gw-shortcut{right:0}
+  .gw-launcher .gw-shortcut:hover::before{background:var(--gw-tint)}
+  .gw-shortcut-icon{width:17px;height:17px}
+  .gw-panel{width:min(244px,calc(100vw - 66px));right:52px;gap:6px;padding:8px;border-radius:12px}
+  .gw-panel .gw-dismiss{width:44px;height:44px}
+  .gw-panel .gw-visibility{min-height:44px}
+  .gw-launcher[data-inline]{
+    position:relative;flex:none;inset:auto;transform:none;
+  }
+  .gw-launcher[data-inline][data-orbs-hidden]{width:0}
+  .gw-launcher[data-inline]::before{inset:0 0 -44px -44px}
+  .gw-launcher[data-inline] .gw-main{padding:0;border-radius:50%;touch-action:manipulation}
+  .gw-launcher[data-inline] .gw-create{top:100%;right:0}
+  .gw-launcher[data-inline] .gw-settings{top:100%;right:100%}
+  .gw-launcher[data-inline] .gw-panel{
+    right:0;top:calc(200% + 2px);
+    max-height:calc(100dvh - 108px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+  }
+}
+@media(max-width:550px) and (max-height:160px){
+  .gw-launcher:not([data-dragging],[data-inline]){top:clamp(0px,var(--gw-top,50dvh),calc(100dvh - 44px))}
+  .gw-launcher:not([data-inline]) .gw-create{right:51px}
+  .gw-launcher:not([data-inline]) .gw-settings{right:97px}
+}
 @media(prefers-reduced-motion:reduce){.gw-launcher .gw-main,.gw-launcher .gw-shortcut,.gw-shortcut::before{transition:none!important}}
 `;
 
@@ -207,6 +248,7 @@
     });
 
     function placePanel() {
+      if (element.hasAttribute('data-inline')) return;
       const top = element.getBoundingClientRect().top;
       const max = window.innerHeight - top - panel.offsetHeight - 8;
       panel.style.setProperty('--gw-panel-top', Math.max(8 - top, Math.min(0, max)) + 'px');
@@ -262,7 +304,7 @@
       if (event.pointerType === 'touch') event.preventDefault();
     });
     launcher.addEventListener('pointermove', event => {
-      if (press?.id !== event.pointerId || press.longPressed) return;
+      if (press?.id !== event.pointerId || press.longPressed || element.hasAttribute('data-inline')) return;
       if (press.position === undefined) {
         if (Math.abs(event.clientX - press.startX) <= dragThreshold && Math.abs(event.clientY - press.startY) <= dragThreshold) return;
         clearTimeout(longPressTimer);
@@ -271,10 +313,11 @@
         suppressClick = true;
         element.setAttribute('data-dragging', '');
       }
+      const size = element.offsetHeight;
       const width = document.documentElement.clientWidth;
       const height = window.innerHeight;
-      const x = Math.max(0, Math.min(width - orbSize, event.clientX - orbSize / 2));
-      const y = Math.max(0, Math.min(height - orbSize, event.clientY - orbSize / 2));
+      const x = Math.max(0, Math.min(width - size, event.clientX - size / 2));
+      const y = Math.max(0, Math.min(height - size, event.clientY - size / 2));
       press.position = y / Math.max(1, height);
       element.style.setProperty('--gw-drag-x', x + 'px');
       element.style.setProperty('--gw-drag-y', y + 'px');

@@ -20,7 +20,7 @@ const imageUrl = origin + imagePath;
 const signedImage = `https://${imageHost}/fixture-image.png?jwt=fixture`;
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMw77gLAAKWAZ1IiRmPAAAAAElFTkSuQmCC', 'base64');
 const escape = value => String(value).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('"', '&quot;');
-const html = body => `<!doctype html><html><head><meta charset="utf-8"><meta name="user-login" content="fixture"><title>Fixture Gist</title></head><body>${body}</body></html>`;
+const html = body => `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="user-login" content="fixture"><title>Fixture Gist</title></head><body>${body}</body></html>`;
 const mutationForm = (target, method) => `<form method="post" action="${target}">
   <input type="hidden" name="_method" value="${method}">
   <input type="hidden" name="authenticity_token" value="fixture-${method}">
@@ -480,13 +480,56 @@ async function run(mode) {
     await library.getByRole('heading', { name: '代码库', exact: true }).waitFor();
     assert.equal(library.url(), origin + '/');
     assert.equal(external.url(), 'https://other.test/');
+    await checkMobileLibrary(browser, library);
     assert.deepEqual(errors, []);
-    console.log(`PASS ${mode}: library, search, 52 languages, word wrap and source fidelity, previews, inline renaming, comment image upload and rendering, draft confirmations, publish/delete with cancellation and retry, launcher and routing.`);
+    console.log(`PASS ${mode}: desktop and mobile library, search, 52 languages, word wrap and source fidelity, previews, inline renaming, comment image upload and rendering, draft confirmations, publish/delete with cancellation and retry, launcher and routing.`);
   } finally {
     await browser?.close();
     fixture?.close();
     await fs.rm(tmp, { recursive: true, force: true });
   }
+}
+
+async function checkMobileLibrary(browser, page) {
+  const mobile = await browser.newCDPSession(page);
+  const card = page.locator('.card').first();
+  await card.waitFor();
+  for (const [width, height] of [[375, 667], [390, 664], [430, 776]]) {
+    await mobile.send('Emulation.setDeviceMetricsOverride', { width, height, mobile: true, deviceScaleFactor: 1 });
+    await page.locator('.top .gw-launcher[data-inline]').waitFor();
+    const layout = await card.evaluate(node => {
+      const workspace = node.closest('dialog');
+      const preview = node.querySelector('.card-preview').getBoundingClientRect();
+      const launcher = workspace.querySelector('.gw-main').getBoundingClientRect();
+      return {
+        width: workspace.clientWidth, scrollWidth: workspace.scrollWidth,
+        previewInView: preview.bottom <= visualViewport.height,
+        launcherHeight: launcher.height, launcherAboveCard: launcher.bottom <= node.getBoundingClientRect().top,
+      };
+    });
+    assert.deepEqual(layout, { width, scrollWidth: width, previewInView: true, launcherHeight: 44, launcherAboveCard: true });
+  }
+  const filters = page.getByRole('button', { name: /^筛选/ });
+  const language = page.getByRole('button', { name: /^编程语言/ });
+  await language.waitFor({ state: 'hidden' });
+  await filters.click();
+  await language.click();
+  await page.getByRole('searchbox', { name: '搜索语言' }).fill('MATLAB');
+  await page.getByRole('checkbox', { name: 'MATLAB', exact: true }).check();
+  assert.match(await filters.textContent(), /筛选 · 1/);
+  await filters.click();
+  await language.waitFor({ state: 'hidden' });
+  await card.waitFor();
+  await filters.click();
+  await page.getByRole('button', { name: '清除筛选' }).click();
+  assert.equal(await filters.textContent(), '筛选');
+  await page.locator('#library-query').fill('fixture');
+  await page.getByRole('button', { name: '搜索公开 Gist', exact: true }).click();
+  await page.getByRole('button', { name: '打开 Public result', exact: true }).click();
+  await page.getByRole('button', { name: 'public.py', exact: true }).waitFor();
+  await page.getByRole('button', { name: '返回列表', exact: true }).click();
+  await page.getByRole('button', { name: '我的 Gist', exact: true }).click();
+  await page.getByRole('button', { name: '打开 Language exhibit', exact: true }).waitFor();
 }
 
 async function editFileName(page, current, next) {
