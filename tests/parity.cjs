@@ -494,20 +494,25 @@ async function checkMobileLibrary(browser, page) {
   const mobile = await browser.newCDPSession(page);
   const card = page.locator('.card').first();
   await card.waitFor();
-  for (const [width, height] of [[375, 667], [390, 664], [430, 776]]) {
+  for (const [width, height] of [[375, 667], [390, 664], [430, 776], [440, 830]]) {
     await mobile.send('Emulation.setDeviceMetricsOverride', { width, height, mobile: true, deviceScaleFactor: 1 });
-    await page.locator('.top .gw-launcher[data-inline]').waitFor();
+    await page.waitForFunction(expected => {
+      const orb = document.querySelector('#gist-workspace-extension').shadowRoot.querySelector('dialog .gw-main');
+      return orb.getBoundingClientRect().right === expected - 4;
+    }, width);
     const layout = await card.evaluate(node => {
       const workspace = node.closest('dialog');
       const preview = node.querySelector('.card-preview').getBoundingClientRect();
       const launcher = workspace.querySelector('.gw-main').getBoundingClientRect();
+      const nav = workspace.querySelector('.nav');
       return {
         width: workspace.clientWidth, scrollWidth: workspace.scrollWidth,
         previewInView: preview.bottom <= visualViewport.height,
-        launcherHeight: launcher.height, launcherAboveCard: launcher.bottom <= node.getBoundingClientRect().top,
+        launcherHeight: launcher.height, launcherBesideCard: launcher.left >= node.getBoundingClientRect().right,
+        navigationFits: nav.scrollWidth === nav.clientWidth,
       };
     });
-    assert.deepEqual(layout, { width, scrollWidth: width, previewInView: true, launcherHeight: 44, launcherAboveCard: true });
+    assert.deepEqual(layout, { width, scrollWidth: width, previewInView: true, launcherHeight: 44, launcherBesideCard: true, navigationFits: true });
   }
   const filters = page.getByRole('button', { name: /^筛选/ });
   const language = page.getByRole('button', { name: /^编程语言/ });
@@ -530,6 +535,86 @@ async function checkMobileLibrary(browser, page) {
   await page.getByRole('button', { name: '返回列表', exact: true }).click();
   await page.getByRole('button', { name: '我的 Gist', exact: true }).click();
   await page.getByRole('button', { name: '打开 Language exhibit', exact: true }).waitFor();
+  await page.getByRole('button', { name: '创建', exact: true }).click();
+  const toolbar = await page.locator('.draft-toolbar').boundingBox();
+  const metadata = await page.locator('.draft-settings summary').boundingBox();
+  assert(toolbar.height <= 48, 'The default create toolbar should occupy one touch row');
+  assert(metadata.y + metadata.height <= 440, 'Title and tags should be near the editor');
+  await page.getByRole('button', { name: '编程语言：Plain Text', exact: true }).click();
+  await page.getByRole('combobox', { name: '编程语言', exact: true }).waitFor();
+  await page.keyboard.press('Escape');
+  await page.getByRole('combobox', { name: '编程语言', exact: true }).waitFor({ state: 'hidden' });
+  await page.getByRole('button', { name: '我的 Gist', exact: true }).click();
+
+  await mobile.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 1 });
+  const orb = page.locator('.gw-main');
+  const workspace = page.getByRole('dialog', { name: 'Gist 工作台', exact: true });
+  const collapse = page.getByRole('button', { name: '收起快捷操作', exact: true });
+  const settings = page.getByRole('button', { name: '控制面板', exact: true });
+  const create = page.locator('.gw-create');
+  await collapse.waitFor({ state: 'hidden' });
+  await mobile.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [await centerOf(orb)] });
+  await collapse.waitFor();
+  await mobile.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+  const stack = await Promise.all([orb, create, settings, collapse].map(control => control.boundingBox()));
+  for (const [index, box] of stack.entries()) {
+    assert.deepEqual([box.x, box.width, box.height], [stack[0].x, 44, 44]);
+    assert.equal(box.y - stack[0].y, index * 47, 'The mobile shortcuts use a vertical stack with separate touch targets');
+  }
+  await mobile.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [await centerOf(collapse)] });
+  await mobile.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+  await collapse.waitFor({ state: 'hidden' });
+  await settings.waitFor({ state: 'hidden' });
+  assert.equal(await orb.getAttribute('aria-pressed'), 'true', 'Collapsing the shortcuts must leave the workspace open');
+
+  const scrollBeforeDrag = await workspace.evaluate(node => node.scrollTop);
+  await dragTouchOrb(mobile, orb, 1, 190);
+  const left = await orb.boundingBox();
+  assert.equal(left.x, 4);
+  assert.equal(await orb.getAttribute('aria-pressed'), 'true', 'A drag in the open workspace must not toggle it');
+  assert.equal(await workspace.evaluate(node => node.scrollTop), scrollBeforeDrag, 'Dragging the orb must not scroll the workspace');
+  assert((await page.locator('.card').first().boundingBox()).x >= left.x + left.width);
+  await orb.click();
+  await page.getByRole('button', { name: '打开 Gist 工作台', exact: true }).waitFor();
+  assert.equal((await orb.boundingBox()).x, 4);
+  await dragTouchOrb(mobile, orb, 439, 825);
+  const right = await orb.boundingBox();
+  assert.deepEqual([right.x + right.width, right.y + right.height], [436, 826]);
+  assert.equal(await orb.getAttribute('aria-pressed'), 'false', 'A drag on the native page must not open the workspace');
+  await orb.click();
+  await page.getByRole('heading', { name: '代码库', exact: true }).waitFor();
+  assert.equal((await orb.boundingBox()).x + right.width, 436);
+
+  await mobile.send('Emulation.setDeviceMetricsOverride', { width: 440, height: 320, mobile: true, deviceScaleFactor: 1 });
+  await page.waitForFunction(() => {
+    const workspace = document.querySelector('#gist-workspace-extension').shadowRoot.querySelector('dialog[open]');
+    return workspace.scrollHeight > workspace.clientHeight && workspace.clientHeight === 320;
+  });
+  await page.mouse.move(145, 273);
+  await page.mouse.wheel(0, 160);
+  await page.waitForFunction(() => document.querySelector('#gist-workspace-extension').shadowRoot.querySelector('dialog[open]').scrollTop > 0);
+  assert.equal(await orb.getAttribute('aria-pressed'), 'true');
+  await page.getByRole('heading', { name: '代码库', exact: true }).waitFor();
+}
+
+async function dragTouchOrb(mobile, orb, x, y) {
+  await swipeTouch(mobile, await centerOf(orb), { x, y });
+}
+
+async function centerOf(control) {
+  const box = await control.boundingBox();
+  return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+}
+
+async function swipeTouch(mobile, from, to) {
+  await mobile.send('Input.dispatchTouchEvent', {
+    type: 'touchStart', touchPoints: [from],
+  });
+  await mobile.send('Input.dispatchTouchEvent', {
+    type: 'touchMove', touchPoints: [{ x: (from.x + to.x) / 2, y: (from.y + to.y) / 2 }],
+  });
+  await mobile.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [to] });
+  await mobile.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
 }
 
 async function editFileName(page, current, next) {

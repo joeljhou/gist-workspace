@@ -1,8 +1,8 @@
 'use strict';
 
 const toggleMenu = 'gist-workspace-toggle';
+const selectionMenu = 'gist-workspace-create-selection';
 const visibilityMenu = 'gist-workspace-launcher';
-const contexts = ['page', 'frame', 'selection', 'link', 'image', 'video', 'audio', 'editable'];
 const text = {
   open: '打开 Gist 工作台',
   close: '显示原网页',
@@ -15,7 +15,11 @@ async function createMenus() {
   await chrome.contextMenus.removeAll();
   const create = options => new Promise(resolve => chrome.contextMenus.create(options, resolve));
   await Promise.all([
-    create({ id: toggleMenu, title: text.open, contexts }),
+    create({ id: toggleMenu, title: text.open, contexts: ['page'] }),
+    create({
+      id: selectionMenu, title: '创建 Gist 代码', contexts: ['selection'],
+      documentUrlPatterns: ['http://*/*', 'https://*/*'],
+    }),
     create({ id: visibilityMenu, title: text.hide, contexts: ['action'] }),
   ]);
   await refreshMenus();
@@ -28,10 +32,15 @@ function intentKey(tabId) {
   return 'gist-workspace-entry:' + tabId;
 }
 
-async function openGist(destination = 'library') {
-  const tab = await chrome.tabs.create({ url: 'about:blank' });
-  await chrome.storage.session.set({ [intentKey(tab.id)]: destination });
-  return chrome.tabs.update(tab.id, { url: 'https://gist.github.com/' });
+async function openGist(intent = 'library', sourceTab) {
+  const tab = await chrome.tabs.create({ url: 'about:blank', windowId: sourceTab?.windowId, openerTabId: sourceTab?.id });
+  try {
+    await chrome.storage.session.set({ [intentKey(tab.id)]: intent });
+    return await chrome.tabs.update(tab.id, { url: 'https://gist.github.com/' });
+  } catch (error) {
+    await chrome.tabs.remove(tab.id).catch(() => {});
+    throw error;
+  }
 }
 
 async function takeIntent(tabId) {
@@ -41,9 +50,9 @@ async function takeIntent(tabId) {
   return destination || null;
 }
 
-async function askTab(tabId, type) {
+async function askTab(tabId, type, frameId = 0) {
   if (tabId === undefined) return null;
-  try { return await chrome.tabs.sendMessage(tabId, { type }, { frameId: 0 }); }
+  try { return await chrome.tabs.sendMessage(tabId, { type }, { frameId }); }
   catch { return null; }
 }
 
@@ -80,6 +89,15 @@ async function toggleWorkspace(tabId) {
 
 async function handleMenuClick(info, tab) {
   if (info.menuItemId === toggleMenu) await toggleWorkspace(tab?.id);
+  if (info.menuItemId === selectionMenu && typeof info.selectionText === 'string') {
+    const selection = await askTab(tab?.id, 'gist:take-menu-selection', info.frameId);
+    if (selection?.text === null) return;
+    const raw = selection?.text;
+    // Chrome can normalize whitespace in OnClickData. Prefer the source frame when it has the same selection.
+    const comparable = value => value.trim().replace(/\s+/g, ' ');
+    const content = typeof raw === 'string' && comparable(raw) === comparable(info.selectionText) ? raw : info.selectionText;
+    if (content.trim()) await openGist({ destination: 'create', content }, tab);
+  }
   if (info.menuItemId === visibilityMenu) {
     const { launcherVisible } = await chrome.storage.local.get({ launcherVisible: true });
     await chrome.storage.local.set({ launcherVisible: !launcherVisible });

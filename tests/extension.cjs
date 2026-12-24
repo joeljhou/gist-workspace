@@ -13,6 +13,9 @@ const nativeGist = 'https://gist.github.com/?source=fixture#native-anchor';
 const launchLabel = '打开 Gist 工作台';
 const restoreLabel = '显示原网页';
 const menuId = 'gist-workspace-toggle';
+const selectionMenuId = 'gist-workspace-create-selection';
+const selectionSample = '  const label = "<Gist> & 你好";\n\tconst value = "😀";\n\n  console.log(label, value);  \n';
+const escapedSelection = selectionSample.replaceAll('&', '&amp;').replaceAll('<', '&lt;');
 
 const gistHtml = `<!doctype html><meta charset="utf-8"><meta name="user-login" content="fixture">
   <title>GitHub Gist fixture</title><body><h1>GitHub original</h1><button>Original control</button></body>`;
@@ -28,12 +31,15 @@ async function run() {
   const spki = new X509Certificate(cert).publicKey.export({ type: 'spki', format: 'der' });
   const trustedFixtureKey = createHash('sha256').update(spki).digest('base64');
   let redirectNextGistHome = false;
+  const gistWrites = [];
   const fixture = https.createServer({ key, cert }, (request, response) => {
     response.setHeader('Content-Type', 'text/html; charset=utf-8');
     if (request.headers.host === 'site-fixture.test') {
       response.setHeader('Content-Security-Policy', "default-src 'none'");
-      response.end('<!doctype html><title>Other site</title><h1>Outside GitHub</h1><button>Original control</button>');
+      response.end('<!doctype html><meta charset="utf-8"><title>Other site</title><h1>Outside GitHub</h1><button>Original control</button>' +
+        (request.url === '/selection' ? '<pre id="sample">' + escapedSelection + '</pre>' : ''));
     } else if (request.headers.host === 'gist.github.com') {
+      if (request.method === 'POST') gistWrites.push(request.url);
       const url = new URL(request.url, 'https://gist.github.com/');
       if (redirectNextGistHome && url.pathname === '/') {
         redirectNextGistHome = false;
@@ -63,11 +69,11 @@ async function run() {
     const homeBall = home.getByRole('button', { name: launchLabel, exact: true });
     await homeBall.waitFor();
     const mark = await homeBall.boundingBox();
-    assert.deepEqual([mark.width, mark.height, mark.x + mark.width], [41, 36, 1440], 'CSP should allow the flush dock styling');
+    assert.deepEqual([mark.width, mark.height, mark.x + mark.width], [36, 36, 1436], 'CSP should allow the complete right dock styling');
     assert.deepEqual(await homeBall.evaluate(button => {
       const style = getComputedStyle(button);
       return [style.borderRadius, style.backgroundColor, style.opacity];
-    }), ['36px 0px 0px 36px', 'rgb(255, 255, 255)', '0.7']);
+    }), ['50%', 'rgb(255, 255, 255)', '0.7']);
     await home.waitForFunction(() => {
       const icon = document.querySelector('#gist-workspace-launcher').shadowRoot.querySelector('img');
       return icon.naturalWidth > 0 || !icon.nextElementSibling.hidden;
@@ -159,12 +165,32 @@ async function run() {
     assert.equal(await settings.isVisible(), false, 'Dragging should hide shortcuts');
     await home.mouse.up();
     const docked = await homeBall.boundingBox();
-    assert.deepEqual([docked.x + docked.width, docked.y], [1440, 512], 'Release should snap to the right at the dropped height');
+    assert.deepEqual([docked.x, docked.y], [4, 512], 'Release should snap to the nearer left edge at the dropped height');
     assert.equal(context.pages().length, 2, 'Release should not also open the workspace');
     await another.waitForFunction(() => {
       const orb = document.querySelector('#gist-workspace-launcher')?.shadowRoot.querySelector('.gw-main');
-      return orb?.getBoundingClientRect().top === 512;
+      const box = orb?.getBoundingClientRect();
+      return box?.left === 4 && box.top === 512;
     });
+    await home.setViewportSize({ width: 720, height: 300 });
+    await home.waitForFunction(() => {
+      const orb = document.querySelector('#gist-workspace-launcher').shadowRoot.querySelector('.gw-main');
+      const box = orb.getBoundingClientRect();
+      return box.left === 4 && box.bottom <= innerHeight - 4;
+    });
+    const resized = await homeBall.boundingBox();
+    await home.mouse.move(resized.x + 18, resized.y + 18);
+    await home.mouse.down();
+    await home.mouse.move(719, 298, { steps: 10 });
+    await home.mouse.up();
+    const right = await homeBall.boundingBox();
+    assert.deepEqual([right.x + right.width, right.y + right.height], [716, 296], 'Right and bottom bounds allow the complete orb');
+    await home.setViewportSize({ width: 1440, height: 860 });
+    await home.waitForFunction(() => {
+      const orb = document.querySelector('#gist-workspace-launcher').shadowRoot.querySelector('.gw-main');
+      return orb.getBoundingClientRect().right === innerWidth - 4;
+    });
+    const restored = await homeBall.boundingBox();
     await homeBall.hover();
     await settings.click();
     await shouldHide.click();
@@ -183,7 +209,7 @@ async function run() {
     await homeBall.waitFor();
     await otherBall.waitFor();
     assert.equal(context.pages().length, 2, 'Showing a hidden launcher should leave existing tabs alone');
-    assert.equal((await otherBall.boundingBox()).y, docked.y, 'The dock position should survive reload');
+    assert.deepEqual(await otherBall.boundingBox(), restored, 'Both the dock side and height should survive reload');
 
     await another.bringToFront();
     const touch = await context.newCDPSession(another);
@@ -256,8 +282,11 @@ async function run() {
     await openedFromMenu.getByRole('heading', { name: '代码库', exact: true }).waitFor();
     assert.equal(openedFromMenu.url(), 'https://gist.github.com/discover');
     assert.equal(another.url(), outside + '/other');
+
+    await checkSelectionMenu(context, worker, editor);
+    assert.deepEqual(gistWrites, [], 'The selection action must not submit anything to GitHub');
     assert.deepEqual(errors, []);
-    console.log('PASS: MV3 menus, strict-CSP launcher, dock and tooltip styles, hover and collapse timing, keyboard navigation, drag and snap, touch long press, global hide/restore and tab routing.');
+    console.log('PASS: MV3 menus, selected text and unsaved draft protection, strict-CSP launcher, dock and tooltip styles, hover and collapse timing, keyboard navigation, drag and snap, touch long press, global hide/restore and tab routing.');
   } catch (error) {
     for (const page of context.pages()) {
       console.error(page.url(), (await page.locator('html').ariaSnapshot({ timeout: 1000 }).catch(() => '')).slice(0, 1100));
@@ -271,10 +300,60 @@ async function run() {
 }
 
 function invokeMenu(worker, id) {
-  return worker.evaluate(async menuItemId => {
+  return invokeContextMenu(worker, { menuItemId: id });
+}
+
+function invokeContextMenu(worker, info) {
+  return worker.evaluate(async menuInfo => {
     const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-    return handleMenuClick({ menuItemId }, tab);
-  }, id);
+    return handleMenuClick(menuInfo, tab);
+  }, info);
+}
+
+async function checkSelectionMenu(browser, worker, existingDraft) {
+  const textbox = page => page.getByRole('textbox', { name: '文件内容', exact: true });
+  await existingDraft.bringToFront();
+  await textbox(existingDraft).fill('unsaved text in the original draft');
+  await textbox(existingDraft).evaluate(node => node.setSelectionRange(0, 12));
+  await textbox(existingDraft).click({ button: 'right' });
+  const [fromDraft] = await Promise.all([
+    browser.waitForEvent('page'),
+    invokeContextMenu(worker, { menuItemId: selectionMenuId, selectionText: 'unsaved text' }),
+  ]);
+  await textbox(fromDraft).waitFor();
+  assert.equal(await textbox(fromDraft).inputValue(), 'unsaved text');
+  assert.equal(await textbox(existingDraft).inputValue(), 'unsaved text in the original draft');
+  await fromDraft.getByRole('button', { name: '取消', exact: true }).click();
+  await fromDraft.getByRole('dialog', { name: '放弃未保存的修改？' }).waitFor();
+
+  const source = await browser.newPage();
+  await source.goto(outside + '/selection');
+  await source.locator('#sample').evaluate(node => {
+    const range = document.createRange();
+    range.selectNodeContents(node);
+    getSelection().removeAllRanges();
+    getSelection().addRange(range);
+  });
+  await source.locator('#sample').click({ button: 'right' });
+  const compact = selectionSample.trim().replace(/\s+/g, ' ');
+  const [fromPage] = await Promise.all([
+    browser.waitForEvent('page'),
+    invokeContextMenu(worker, { menuItemId: selectionMenuId, selectionText: compact }),
+  ]);
+  await textbox(fromPage).waitFor();
+  assert.equal(await textbox(fromPage).inputValue(), selectionSample, 'Source whitespace and Unicode must survive browser normalization');
+  assert.equal(await textbox(fromPage).evaluate(node => node.getRootNode().activeElement === node), true);
+  assert.equal(fromPage.url(), 'https://gist.github.com/');
+  await fromPage.getByRole('radio', { name: 'Secret', exact: true }).check();
+  await textbox(fromPage).fill(selectionSample + '// edited');
+  assert.equal(await textbox(fromPage).inputValue(), selectionSample + '// edited');
+
+  await source.bringToFront();
+  await source.evaluate(() => getSelection().removeAllRanges());
+  await source.locator('#sample').click({ button: 'right' });
+  const tabCount = browser.pages().length;
+  await invokeContextMenu(worker, { menuItemId: selectionMenuId, selectionText: ' \t\n ' });
+  assert.equal(browser.pages().length, tabCount, 'A whitespace-only selection must not create a tab');
 }
 
 function readMenuTitle(worker) {
