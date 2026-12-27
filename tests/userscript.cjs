@@ -4,6 +4,7 @@ const { chromium } = require(process.env.GIST_PLAYWRIGHT || 'playwright');
 const checkCommentRaces = require('./comment-races.cjs');
 const checkListing = require('./listing.cjs');
 const checkReviewFixes = require('./review-fixes.cjs');
+const checkDetailPerf = require('./detail-perf.cjs');
 
 const userscriptPath = path.join(__dirname, '../dist/gist-workspace.user.js');
 const deletedHelperText = '隐藏后，可在扩展或油猴菜单中选择「显示 Gist 悬浮球」。';
@@ -323,53 +324,60 @@ async function run() {
     const readTabStats = () => page.evaluate(() => ({ ...window.__tabOverflowStats }));
     await openOrb().click();
     await page.getByRole('button', { name: 'alpha.js', exact: true }).waitFor();
-    assert.deepEqual(await readTabStats(), {
-      tabObserversCreated: 1, tabObserversActive: 1, tabScrollAdded: 1, tabScrollActive: 1,
-    });
+    await page.locator('.pending').waitFor({ state: 'detached' });
+    const afterOpen = await readTabStats();
+    assert.equal(afterOpen.tabObserversActive, 1);
+    assert.equal(afterOpen.tabScrollActive, 1);
     for (const filename of ['beta.py', 'gamma.ts', 'delta.md', 'epsilon.sh', 'alpha.js', 'delta.md']) {
       await page.getByRole('button', { name: filename, exact: true }).click();
     }
     await page.getByRole('button', { name: '预览', exact: true }).click();
     await page.getByRole('button', { name: '源码', exact: true }).click();
-    assert.deepEqual(await readTabStats(), {
-      tabObserversCreated: 1, tabObserversActive: 1, tabScrollAdded: 1, tabScrollActive: 1,
-    });
+    assert.deepEqual(await readTabStats(), afterOpen);
     await page.getByRole('button', { name: '编辑', exact: true }).click();
     await page.getByRole('button', { name: '保存修改', exact: true }).waitFor();
     for (const filename of ['beta.py', 'gamma.ts', 'alpha.js']) {
       await page.getByRole('button', { name: filename, exact: true }).click();
     }
-    assert.deepEqual(await readTabStats(), {
-      tabObserversCreated: 2, tabObserversActive: 1, tabScrollAdded: 2, tabScrollActive: 1,
-    });
+    const afterEdit = await readTabStats();
+    assert.equal(afterEdit.tabObserversCreated, afterOpen.tabObserversCreated + 1);
+    assert.equal(afterEdit.tabScrollAdded, afterOpen.tabScrollAdded + 1);
+    assert.equal(afterEdit.tabObserversActive, 1);
+    assert.equal(afterEdit.tabScrollActive, 1);
     await page.getByRole('button', { name: '取消', exact: true }).click();
     await page.getByRole('button', { name: '返回列表', exact: true }).waitFor();
-    assert.deepEqual(await readTabStats(), {
-      tabObserversCreated: 3, tabObserversActive: 1, tabScrollAdded: 3, tabScrollActive: 1,
-    });
+    await page.locator('.pending').waitFor({ state: 'detached' });
+    const afterCancel = await readTabStats();
+    assert.equal(afterCancel.tabObserversActive, 1);
+    assert.equal(afterCancel.tabScrollActive, 1);
     await page.getByRole('button', { name: '返回列表', exact: true }).click();
     await page.getByRole('heading', { name: '我的 Gist', exact: true }).waitFor();
-    assert.deepEqual(await readTabStats(), {
-      tabObserversCreated: 3, tabObserversActive: 0, tabScrollAdded: 3, tabScrollActive: 0,
-    });
+    const afterLibrary = await readTabStats();
+    assert.equal(afterLibrary.tabObserversActive, 0);
+    assert.equal(afterLibrary.tabScrollActive, 0);
     await page.getByRole('button', { name: '当前 Gist', exact: true }).click();
     await page.getByRole('button', { name: 'alpha.js', exact: true }).waitFor();
+    await page.locator('.pending').waitFor({ state: 'detached' });
     await page.getByRole('button', { name: 'gamma.ts', exact: true }).click();
-    assert.deepEqual(await readTabStats(), {
-      tabObserversCreated: 4, tabObserversActive: 1, tabScrollAdded: 4, tabScrollActive: 1,
-    });
+    const afterReopen = await readTabStats();
+    assert.equal(afterReopen.tabObserversActive, 1);
+    assert.equal(afterReopen.tabScrollActive, 1);
+    await page.getByRole('button', { name: 'alpha.js', exact: true }).click();
+    await page.getByRole('button', { name: 'gamma.ts', exact: true }).click();
+    assert.equal((await readTabStats()).tabObserversCreated, afterReopen.tabObserversCreated);
     await closeOrb().click();
     await openOrb().waitFor();
-    assert.deepEqual(await readTabStats(), {
-      tabObserversCreated: 4, tabObserversActive: 0, tabScrollAdded: 4, tabScrollActive: 0,
-    });
+    const afterClose = await readTabStats();
+    assert.equal(afterClose.tabObserversActive, 0);
+    assert.equal(afterClose.tabScrollActive, 0);
     assert.equal(await page.evaluate(() => document.querySelector('#gist-workspace-extension').shadowRoot.querySelector('main').childElementCount), 0);
     await openOrb().click();
     await page.getByRole('button', { name: 'gamma.ts', exact: true }).waitFor();
+    await page.locator('.pending').waitFor({ state: 'detached' });
     assert.equal(await page.getByRole('button', { name: 'gamma.ts', exact: true }).getAttribute('aria-pressed'), 'true');
-    assert.deepEqual(await readTabStats(), {
-      tabObserversCreated: 5, tabObserversActive: 1, tabScrollAdded: 5, tabScrollActive: 1,
-    });
+    const afterRestore = await readTabStats();
+    assert.equal(afterRestore.tabObserversActive, 1);
+    assert.equal(afterRestore.tabScrollActive, 1);
 
     // External site opens /discover for library and / for create.
     await page.goto('https://other.test/');
@@ -386,6 +394,7 @@ async function run() {
     await checkCommentRaces(browser, page => mountUserscript(page, [['locale', 'zh-CN']]));
     await checkListing(browser, page => mountUserscript(page, [['locale', 'zh-CN']]));
     await checkReviewFixes(browser, page => mountUserscript(page, [['locale', 'zh-CN']]));
+    await checkDetailPerf(browser, page => mountUserscript(page, [['locale', 'zh-CN']]));
     console.log('PASS userscript: English detection, GM menu updates, unified control panel, orb visibility sync, draft fidelity, live confirmation, native title restoration, comment draft lifecycle/GC and bidirectional URL routing.');
   } finally {
     await browser.close();

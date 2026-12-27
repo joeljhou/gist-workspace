@@ -30,6 +30,9 @@
     retry: ['重试', 'Retry'],
     retryAll: ['重试失败项', 'Retry failed'],
     load: count => [`补齐剩余 ${count} 条`, `Load ${count} remaining`],
+    displayPending: ['正在读取操作和评论…', 'Loading actions and comments…'],
+    displayFailed: ['操作和评论未能加载。', 'Actions and comments could not be loaded.'],
+    editFailed: ['编辑源未能加载，当前仅显示网页预览。', 'The edit source could not be loaded. Showing the page preview only.'],
     resume: ['继续加载', 'Resume loading'],
     progress(pending, failed) {
       return [

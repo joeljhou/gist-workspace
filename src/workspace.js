@@ -1814,6 +1814,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     cancelDetail();
     invalidateLibrary();
     openedLanguages.clear();
+    clearDetailCache();
     cardHighlightCache.clear();
     stopPublicSearch();
     const error = readError('identity', t(...listing.changed));
@@ -1986,6 +1987,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     syncWordWrap = undefined;
     pauseLibrary();
     stopPublicSearch();
+    rememberDetail(state.detail);
     cancelDetail();
     state.open = false;
     if (state.draft) {
@@ -2054,6 +2056,97 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
 
   function currentListing() {
     return usingPublicSearch() ? publicSearch : libraryCache.get(librarySource(state.scope));
+  }
+
+  const detailCache = new Map();
+  const detailCacheLimit = 8;
+  const detailCacheTtl = 45000;
+  const detailCacheBytes = 2 * 1024 * 1024;
+
+  function detailCacheKey(path) {
+    return normalizeLogin(login) + '|' + normalizedPathname(path);
+  }
+
+  function detailEntryBytes(entry) {
+    let bytes = String(entry.description || '').length * 2;
+    for (const file of entry.files) {
+      bytes += String(file.name || '').length * 2;
+      bytes += String(file.content || '').length * 2;
+      bytes += String(file.visibleCode || '').length * 2;
+    }
+    return bytes;
+  }
+
+  function pruneDetailCache() {
+    const now = Date.now();
+    for (const [key, entry] of detailCache) {
+      if (now - entry.savedAt > detailCacheTtl) detailCache.delete(key);
+    }
+    let total = [...detailCache.values()].reduce((sum, entry) => sum + entry.bytes, 0);
+    while (detailCache.size > detailCacheLimit || total > detailCacheBytes) {
+      const oldest = detailCache.keys().next().value;
+      if (oldest == null) break;
+      total -= detailCache.get(oldest).bytes;
+      detailCache.delete(oldest);
+    }
+  }
+
+  function rememberDetail(item) {
+    if (!login || !item?.path || !item.files?.length || item.pending || item.error) return;
+    const files = item.files.map(file => ({
+      name: file.name,
+      content: typeof file.content === 'string' ? file.content : undefined,
+      visibleCode: file.visibleCode || '',
+      incomplete: Boolean(file.incomplete),
+      raw: plainRawUrl(file.raw),
+      anchor: typeof file.anchor === 'string' ? file.anchor : undefined,
+      oid: file.oid || '',
+    }));
+    if (files.some(file => file.content === undefined && !file.visibleCode)) return;
+    const entry = {
+      login: normalizeLogin(login), path: item.path, owner: item.owner,
+      title: item.title || '', tags: [...(item.tags || [])], description: item.title || '',
+      files, date: item.date || '', isPublic: item.isPublic,
+      editable: Boolean(item.editable), savedAt: Date.now(),
+    };
+    entry.bytes = detailEntryBytes(entry);
+    const key = detailCacheKey(item.path);
+    if (entry.bytes > detailCacheBytes) {
+      detailCache.delete(key);
+      return;
+    }
+    detailCache.delete(key);
+    detailCache.set(key, entry);
+    pruneDetailCache();
+  }
+
+  function plainRawUrl(value) {
+    if (typeof value !== 'string' || !value) return undefined;
+    try {
+      const url = new URL(value, location.origin);
+      if (url.search || url.username || url.password) return url.origin + url.pathname;
+      return value;
+    } catch {
+      return undefined;
+    }
+  }
+
+  function takeDetailCache(path) {
+    pruneDetailCache();
+    const key = detailCacheKey(path);
+    const entry = detailCache.get(key);
+    if (!entry || entry.login !== normalizeLogin(login)) return null;
+    detailCache.delete(key);
+    detailCache.set(key, entry);
+    return entry;
+  }
+
+  function forgetDetail(path) {
+    if (path) detailCache.delete(detailCacheKey(path));
+  }
+
+  function clearDetailCache() {
+    detailCache.clear();
   }
 
   function invalidateLibrary(scope) {
@@ -2390,9 +2483,12 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       dialog.scrollTop = state.libraryScroll;
       return;
     }
+    const keepScroll = state.view === 'detail' && state.preserveDetailScroll;
+    const scroll = dialog.scrollTop;
     if (state.view === 'detail') renderDetail();
     if (state.view === 'edit') renderEditor();
-    dialog.scrollTop = 0;
+    dialog.scrollTop = keepScroll ? scroll : 0;
+    state.preserveDetailScroll = false;
   }
 
 
@@ -3652,6 +3748,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
 
   function toLibrary() {
     if (reads.frozen) return;
+    rememberDetail(state.detail);
     cancelDetail();
     state.detail = null;
     clearDraft();
@@ -3894,11 +3991,40 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     };
   }
 
+  function mergeNativeFiles(native, publicFiles = []) {
+    const publicByName = new Map();
+    for (const entry of publicFiles) {
+      const bucket = publicByName.get(entry.name);
+      if (bucket) bucket.items.push(entry);
+      else publicByName.set(entry.name, { items: [entry], index: 0 });
+    }
+    return native.files.map(file => {
+      const bucket = publicByName.get(file.name);
+      if (!bucket) return { ...file };
+      const entry = bucket.items[Math.min(bucket.index++, bucket.items.length - 1)];
+      return { ...entry, ...file };
+    });
+  }
+
+  function paintDetail({ preserve = false } = {}) {
+    if (!state.open || state.view !== 'detail') return;
+    state.preserveDetailScroll = preserve;
+    render();
+  }
+
+  function applyHashSelection(files, hash, locked) {
+    if (locked || !hash.startsWith('#file-')) return;
+    const anchor = hash.replace(/-L\d+(?:-L\d+)?$/i, '');
+    const file = files.findIndex(entry => entry.anchor === hash || entry.anchor === anchor);
+    if (file >= 0) state.selection = file;
+  }
+
   async function openDetail(path, hint = null, { selection = 0, hash = '', edit = false } = {}) {
     const match = path.match(gistPath);
     if (!match) return;
     if (reads.frozen || !state.open) return;
     if (state.view === 'library') state.libraryScroll = dialog.scrollTop;
+    rememberDetail(state.detail);
     cancelDetail();
     const requestId = state.detailRequest;
     const controller = detailController = new AbortController();
@@ -3909,78 +4035,203 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     const sameDetail = Boolean(state.detail?.path && commentDraftKey(state.detail.path) === commentDraftKey(path));
     clearDraft();
     state.selection = selection;
-    // Keep same-path drafts unbound until all reads confirm the current detail.
     if (!sameDetail) {
       state.markdownView = false;
       clearCommentDraft();
     }
-    state.detail = { path, pending: true, openInEditor: edit };
+    const cached = takeDetailCache(path);
+    state.detail = cached ? {
+      path, owner, editable, title: cached.title, tags: [...cached.tags],
+      files: cached.files.map(file => ({ ...file })), date: cached.date,
+      isPublic: cached.isPublic, fromCache: true, displayReady: false, actions: null, comments: null,
+      openInEditor: edit,
+    } : { path, pending: true, openInEditor: edit };
     state.view = 'detail';
     render();
-    try {
-      const [native, page] = await Promise.all([editable ? getNativeForm(path, signal) : null, requestPage(path, { signal })]);
-      if (requestId !== state.detailRequest) return;
-      const publicFiles = nativePageFiles(page.doc);
+
+    const current = () => requestId === state.detailRequest && state.detail?.path === path;
+    let native = null;
+    let page = null;
+    let editError = null;
+    let displayError = null;
+
+    const showNative = value => {
+      if (!current() || !value) return;
+      native = value;
+      const files = mergeNativeFiles(value, page ? nativePageFiles(page.doc) : []);
+      const summary = readDescription(value.description);
+      const previous = state.detail;
+      state.detail = {
+        ...summary, path, owner, editable, files,
+        original: fingerprint(value),
+        date: previous?.date || item?.date,
+        avatar: previous?.avatar || item?.avatar,
+        isPublic: previous?.isPublic,
+        viewerLogin: previous?.viewerLogin || '',
+        actions: previous?.actions || null,
+        comments: previous?.comments || null,
+        displayReady: Boolean(previous?.displayReady),
+        displayError: previous?.displayError,
+        fromCache: false, openInEditor: edit,
+        userSelected: Boolean(previous?.userSelected),
+      };
+      if (!files.some(file => file.content === undefined)) {
+        backfillLanguages(path, files, state.detail.date || item?.date || '');
+      }
+      if (!state.detail.displayReady) paintDetail({ preserve: Boolean(cached || previous?.userSelected) });
+    };
+
+    const showDisplay = value => {
+      if (!current() || !value) return;
+      page = value;
+      const publicFiles = nativePageFiles(value.doc);
       let files;
-      if (native) {
-        const publicByName = new Map();
-        for (const entry of publicFiles) {
-          const bucket = publicByName.get(entry.name);
-          if (bucket) bucket.items.push(entry);
-          else publicByName.set(entry.name, { items: [entry], index: 0 });
-        }
-        files = native.files.map(file => {
-          const bucket = publicByName.get(file.name);
-          if (!bucket) return { ...file };
-          const entry = bucket.items[Math.min(bucket.index++, bucket.items.length - 1)];
-          return { ...entry, ...file };
-        });
-      } else {
-        files = await Promise.all(publicFiles.map(file => readPublicFile(file, signal)));
-      }
-      if (requestId !== state.detailRequest) return;
+      if (native) files = mergeNativeFiles(native, publicFiles);
+      else if (editable && state.detail?.files?.length && !editError) files = mergeNativeFiles({ files: state.detail.files }, publicFiles);
+      else files = publicFiles;
       if (!files.length) throw uiError(t('GitHub 未返回可查看的文件。', 'GitHub did not return any files to display.'));
-      if (!files.some(file => file.incomplete && !file.visibleCode && Object.hasOwn(ambiguousFormats, fileExtension(file.name)))) {
-        const headerDate = (page.doc.querySelector('.gisthead') || page.doc).querySelector('relative-time')?.getAttribute('datetime');
-        backfillLanguages(path, files, headerDate || item?.date || '');
-      }
-      const detailsDescription = page.doc.querySelector('.gist-content [itemprop="about"], .gist-content .gist-description, .gist-description');
+      const detailsDescription = value.doc.querySelector('.gist-content [itemprop="about"], .gist-content .gist-description, .gist-description');
       const description = native?.description ?? detailsDescription?.textContent?.trim() ??
-        item?.title ?? page.doc.querySelector('meta[property="og:title"]')?.content ?? '';
+        item?.title ?? value.doc.querySelector('meta[property="og:title"]')?.content ?? state.detail?.title ?? '';
       const summary = readDescription(description);
-      const header = page.doc.querySelector('.gisthead') || page.doc.querySelector('main') || page.doc;
-      const viewerLogin = commentDraftKey(page.url.pathname) === commentDraftKey(path)
-        ? normalizeLogin(page.doc.querySelector('meta[name="user-login"]')?.content) : '';
+      const header = value.doc.querySelector('.gisthead') || value.doc.querySelector('main') || value.doc;
+      const viewerLogin = commentDraftKey(value.url.pathname) === commentDraftKey(path)
+        ? normalizeLogin(value.doc.querySelector('meta[name="user-login"]')?.content) : '';
+      const userSelected = Boolean(state.detail?.userSelected);
       state.detail = {
         ...summary, path, owner, editable, viewerLogin,
-        original: native && fingerprint(native), files,
-        date: item?.date || header.querySelector('relative-time')?.getAttribute('datetime'),
-        avatar: header.querySelector('img.avatar')?.getAttribute('src') || item?.avatar,
+        original: native ? fingerprint(native) : state.detail?.original,
+        files,
+        date: item?.date || header.querySelector('relative-time')?.getAttribute('datetime') || state.detail?.date,
+        avatar: header.querySelector('img.avatar')?.getAttribute('src') || item?.avatar || state.detail?.avatar,
         isPublic: !secretLabel(header),
-        actions: articleActions(page.doc, path, owner),
-        comments: currentComments(page.doc),
+        actions: articleActions(value.doc, path, owner),
+        comments: currentComments(value.doc),
+        displayReady: true, displayError: null, editError,
+        fromCache: Boolean(state.detail?.fromCache && !native), openInEditor: edit, userSelected,
       };
       if (state.commentDraft && viewerLogin && !matchesCommentDraft(state.commentDraft, path, viewerLogin)) {
         clearCommentDraft();
       }
-      if (hash.startsWith('#file-')) {
-        const anchor = hash.replace(/-L\d+(?:-L\d+)?$/i, '');
-        const file = files.findIndex(file => file.anchor === hash || file.anchor === anchor);
-        if (file >= 0) state.selection = file;
+      applyHashSelection(files, hash, userSelected);
+      if (state.selection >= files.length) state.selection = 0;
+      if (!files.some(file => file.incomplete && !file.visibleCode && Object.hasOwn(ambiguousFormats, fileExtension(file.name)))) {
+        const headerDate = header.querySelector('relative-time')?.getAttribute('datetime');
+        backfillLanguages(path, files, headerDate || item?.date || '');
       }
-      if (state.selection >= state.detail.files.length) state.selection = 0;
       void readSubscription(state.detail, signal);
+      paintDetail({ preserve: true });
+    };
+
+    try {
+      const editTask = editable ? getNativeForm(path, signal).then(value => {
+        showNative(value);
+        return value;
+      }).catch(error => {
+        if (error.kind === 'identity' || signal.aborted) throw error;
+        editError = error;
+        return null;
+      }) : Promise.resolve(null);
+      const displayTask = requestPage(path, { signal }).then(value => {
+        page = value;
+        if (editable && (native || state.detail?.files?.length)) showDisplay(value);
+        return value;
+      }).catch(error => {
+        if (error.kind === 'identity' || signal.aborted) throw error;
+        displayError = error;
+        return null;
+      });
+      editTask.catch(() => {});
+      displayTask.catch(() => {});
+
+      if (editable) {
+        await editTask;
+        if (!current()) return;
+        if (native && !page && !displayError) {
+          void displayTask.then(value => {
+            if (value) showDisplay(value);
+            else if (current() && displayError) {
+              state.detail.displayError = errorMessage(displayError);
+              state.detail.displayReady = false;
+              paintDetail({ preserve: true });
+            }
+          }).catch(error => {
+            if (!current() || error?.name === 'AbortError') return;
+            if (error.kind === 'identity') return;
+            state.detail.displayError = errorMessage(error);
+            state.detail.displayReady = false;
+            paintDetail({ preserve: true });
+          });
+        }
+      }
+
+      const settledPage = page || await displayTask;
+      if (!current()) return;
+      if (editable && !native) await editTask;
+      if (!current()) return;
+
+      if (!settledPage && !native && !state.detail?.files?.length) {
+        throw displayError || editError || uiError(t('GitHub 未返回可查看的文件。', 'GitHub did not return any files to display.'));
+      }
+      if (settledPage && !state.detail?.displayReady) {
+        if (!editable) {
+          const publicFiles = nativePageFiles(settledPage.doc);
+          const files = await Promise.all(publicFiles.map(file => readPublicFile(file, signal)));
+          if (!current()) return;
+          page = settledPage;
+          const detailsDescription = settledPage.doc.querySelector('.gist-content [itemprop="about"], .gist-content .gist-description, .gist-description');
+          const description = detailsDescription?.textContent?.trim() ?? item?.title ??
+            settledPage.doc.querySelector('meta[property="og:title"]')?.content ?? '';
+          const summary = readDescription(description);
+          const header = settledPage.doc.querySelector('.gisthead') || settledPage.doc.querySelector('main') || settledPage.doc;
+          const viewerLogin = commentDraftKey(settledPage.url.pathname) === commentDraftKey(path)
+            ? normalizeLogin(settledPage.doc.querySelector('meta[name="user-login"]')?.content) : '';
+          state.detail = {
+            ...summary, path, owner, editable, viewerLogin, files,
+            date: item?.date || header.querySelector('relative-time')?.getAttribute('datetime'),
+            avatar: header.querySelector('img.avatar')?.getAttribute('src') || item?.avatar,
+            isPublic: !secretLabel(header),
+            actions: articleActions(settledPage.doc, path, owner),
+            comments: currentComments(settledPage.doc),
+            displayReady: true, openInEditor: edit,
+          };
+          applyHashSelection(files, hash, false);
+          if (state.selection >= files.length) state.selection = 0;
+          void readSubscription(state.detail, signal);
+        } else {
+          showDisplay(settledPage);
+        }
+      }
+      if (editable && !native && settledPage) {
+        const publicFiles = nativePageFiles(settledPage.doc);
+        if (!state.detail?.displayReady) showDisplay(settledPage);
+        state.detail.files = publicFiles.map(file => ({ ...file, content: file.visibleCode, incomplete: true }));
+        state.detail.editError = errorMessage(editError || uiError(t(...listing.editFailed)));
+        state.detail.original = null;
+        state.detail.fromCache = false;
+        paintDetail({ preserve: true });
+      } else if (editable && native && !settledPage) {
+        state.detail.displayError = errorMessage(displayError || uiError(t(...listing.displayFailed)));
+        state.detail.displayReady = false;
+        paintDetail({ preserve: true });
+      }
+      rememberDetail(state.detail);
     } catch (error) {
       if (requestId !== state.detailRequest) return;
-      controller.abort();
-      state.detail = { path, error: errorMessage(error), openInEditor: edit };
+      if (state.detail?.files?.length) {
+        state.detail.displayError = errorMessage(error);
+        paintDetail({ preserve: true });
+      } else {
+        controller.abort();
+        state.detail = { path, error: errorMessage(error), openInEditor: edit };
+      }
     }
     if (!state.open) return;
-    if (edit && state.detail.editable) {
-      editGist({ fromNative: true });
+    if (edit && state.detail?.editable && state.detail.original) {
+      await editGist({ fromNative: true });
       return;
     }
-    render();
+    paintDetail({ preserve: Boolean(cached) });
     if (/^#(?:comments|gistcomment-\d+)$/.test(hash)) shadow.getElementById('gist-comments')?.scrollIntoView();
     return state.detail;
   }
@@ -4099,6 +4350,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       }
     }
     unfoldedCards.delete(normalizedPathname(item.path));
+    forgetDetail(item.path);
     invalidateLibrary();
     if (state.open && usingPublicSearch()) void startPublicSearch(publicSearch?.page);
     if (state.open) toLibrary();
@@ -4110,6 +4362,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     if (!action) throw uiError(t('GitHub 未提供转为公开的表单，请打开 GitHub 原页面检查。', 'GitHub did not provide a form to make this Gist public. Check the original Gist.'));
     await postNativeForm(action);
     const selection = state.selection;
+    forgetDetail(item.path);
     await openDetail(item.path, null, { selection });
     if (state.detail.isPublic !== true) {
       state.detail = item;
@@ -4292,7 +4545,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     }, 'btn ghost back'), 'back');
     detailNav.append(back);
     main.append(detailNav);
-    if (item.pending) {
+    if (item.pending && !item.files?.length) {
       const pending = element('p', 'pending', t('正在读取文件…', 'Loading files…'));
       pending.setAttribute('role', 'status');
       main.append(pending);
@@ -4330,9 +4583,9 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     ];
     const subscription = element('div', 'subscription');
     subscription.id = 'gist-subscription';
-    if (item.actions.subscriptions) extra.push(subscription);
-    if (item.actions.desktop) extra.push(newExternalLink(t('在 GitHub Desktop 打开', 'Open in GitHub Desktop'), item.actions.desktop));
-    if (item.editable && !item.isPublic) extra.push(button(t('转为公开', 'Make public'), event => confirmAction({
+    if (item.actions?.subscriptions) extra.push(subscription);
+    if (item.actions?.desktop) extra.push(newExternalLink(t('在 GitHub Desktop 打开', 'Open in GitHub Desktop'), item.actions.desktop));
+    if (item.editable && item.isPublic === false) extra.push(button(t('转为公开', 'Make public'), event => confirmAction({
       title: t('将 Gist 转为公开？', 'Make this Gist public?'),
       message: () => translate(`「${textOf(titleOf(item))}」将出现在公开列表和搜索结果中，公开后无法改回 Secret。`,
         `“${textOf(titleOf(item))}” will appear in public listings and search results. You cannot make it secret again.`),
@@ -4342,7 +4595,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       action: () => publishGist(item),
       trigger: event.currentTarget.closest('details').querySelector('summary'),
     }), 'btn danger'));
-    if (item.actions.delete) extra.push(button(t('删除 Gist', 'Delete Gist'), event => confirmAction({
+    if (item.actions?.delete) extra.push(button(t('删除 Gist', 'Delete Gist'), event => confirmAction({
       title: t('永久删除 Gist？', 'Permanently delete this Gist?'),
       message: () => translate(`「${textOf(titleOf(item))}」将从 GitHub Gist 永久删除。`, `“${textOf(titleOf(item))}” will be permanently deleted from GitHub Gist.`),
       label: t('确认删除', 'Confirm deletion'),
@@ -4356,6 +4609,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
 
     const bar = element('div', 'editor-head');
     bar.append(fileTabs(item.files, index => {
+      item.userSelected = true;
       if (state.selection === index) return;
       state.selection = index;
       state.markdownView = false;
@@ -4366,8 +4620,9 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     const owner = link(item.owner, '/' + item.owner, 'account-link');
     owner.prepend(avatar(item.avatar, item.owner));
     const labels = element('div', 'detail-tags');
-    labels.append(owner, visibilityPill(item.isPublic));
-    for (const tag of item.tags) labels.append(element('span', 'tag-chip', '#' + tag));
+    labels.append(owner);
+    if (item.isPublic !== undefined) labels.append(visibilityPill(item.isPublic));
+    for (const tag of item.tags || []) labels.append(element('span', 'tag-chip', '#' + tag));
     footer.append(labels);
     if (item.date) {
       const date = element('time', 'heading-meta', () => translate('创建于 ', 'Created ') + formatDateTime(item.date));
@@ -4379,17 +4634,17 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     const rail = element('div', 'action-rail');
     rail.setAttribute('role', 'group');
     attr(rail, 'aria-label', t('Gist 常用操作', 'Gist actions'));
-    if (item.actions.star) {
+    if (item.actions?.star) {
       const star = withIcon(button(item.actions.isStarred ? t('已收藏', 'Starred') : t('收藏', 'Star'), () => toggleStar(item), 'btn ghost'), 'star');
       star.setAttribute('aria-pressed', String(item.actions.isStarred));
       rail.append(star);
     }
     rail.append(
-      withIcon(link(t('下载 ZIP', 'Download ZIP'), item.actions.zip || item.path + '/archive/main.zip', 'btn ghost'), 'download'),
+      withIcon(link(t('下载 ZIP', 'Download ZIP'), item.actions?.zip || item.path + '/archive/main.zip', 'btn ghost'), 'download'),
       withIcon(link(t('修订记录', 'Revisions'), item.path + '/revisions', 'btn ghost'), 'history'),
     );
-    if (item.actions.fork) rail.append(withIcon(button('Fork', () => forkGist(item), 'btn ghost'), 'fork'));
-    const comments = renderComments(item);
+    if (item.actions?.fork) rail.append(withIcon(button('Fork', () => forkGist(item), 'btn ghost'), 'fork'));
+    const comments = item.displayReady ? renderComments(item) : null;
     if (comments) {
       rail.append(withIcon(button(item.comments.length ? commentCount(item.comments.length) : t('评论', 'Comments'), () => {
         comments.querySelector('h2').focus({ preventScroll: true });
@@ -4397,8 +4652,19 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       }, 'btn ghost'), 'comment'));
     }
     main.append(editor, footer, rail);
+    if (item.editError) {
+      const notice = element('p', 'notice', item.editError);
+      notice.setAttribute('role', 'alert');
+      main.append(notice, button(t(...listing.retry), () => openDetail(item.path, null, { selection: state.selection }), 'btn retry-edit'));
+    }
+    if (!item.displayReady) {
+      const pending = element('p', item.displayError ? 'notice' : 'pending', item.displayError || t(...listing.displayPending));
+      pending.setAttribute('role', item.displayError ? 'alert' : 'status');
+      main.append(pending);
+      if (item.displayError) main.append(button(t(...listing.retry), () => openDetail(item.path, null, { selection: state.selection }), 'btn retry-display'));
+    }
     if (comments) main.append(comments);
-    updateSubscription(item);
+    if (item.displayReady) updateSubscription(item);
     renderDetailFile(editor, item);
   }
 
@@ -4665,6 +4931,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
         return;
       }
       state.detail.comments = comments;
+      rememberDetail(state.detail);
       if (state.view !== 'detail') return;
       render();
       inform(t('评论已发表', 'Comment posted'));
@@ -5008,13 +5275,30 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     }, { fromNative, content });
   }
 
-  function editGist({ fromNative = false } = {}) {
-    const detail = state.detail;
-    beginDraft({
-      path: detail.path, original: detail.original, title: detail.title,
-      tags: [...detail.tags], tagInput: '', isPublic: detail.isPublic,
-      files: detail.files.map(({ name, content, oid }) => ({ name, content, oid, originalName: name })),
-    }, { selection: state.selection, fromNative });
+  async function editGist({ fromNative = false } = {}) {
+    let detail = state.detail;
+    if (!detail?.path) return;
+    try {
+      if (!detail.original || detail.fromCache) {
+        const native = await getNativeForm(detail.path);
+        if (state.detail?.path !== detail.path) return;
+        detail = state.detail;
+        detail.original = fingerprint(native);
+        detail.files = mergeNativeFiles(native, detail.files);
+        const summary = readDescription(native.description);
+        detail.title = summary.title;
+        detail.tags = summary.tags;
+        detail.fromCache = false;
+        detail.editError = null;
+      }
+      beginDraft({
+        path: detail.path, original: detail.original, title: detail.title,
+        tags: [...(detail.tags || [])], tagInput: '', isPublic: detail.isPublic,
+        files: detail.files.map(({ name, content, oid }) => ({ name, content, oid, originalName: name })),
+      }, { selection: state.selection, fromNative });
+    } catch (error) {
+      inform(errorMessage(error));
+    }
   }
 
   function cancelEdit() {
@@ -5801,6 +6085,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       return;
     }
     state.saving = false;
+    forgetDetail(path);
     invalidateLibrary();
     if (usingPublicSearch()) stopPublicSearch();
     await openDetail(path, { isPublic: draft.isPublic }, { selection: state.selection });
