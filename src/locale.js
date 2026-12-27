@@ -11,7 +11,7 @@
   const menus = {
     'zh-CN': {
       name: 'Gist 工作台', open: '打开 Gist 工作台', close: '显示原网页',
-      hide: '隐藏 Gist 悬浮球', show: '显示 Gist 悬浮球', selection: '创建 Gist 代码', create: '创建 Gist',
+      hide: '隐藏 Gist 悬浮球', show: '显示 Gist 悬浮球', selection: '从选区创建 Gist', create: '创建 Gist',
     },
     en: {
       name: 'Gist Workspace', open: 'Open Gist Workspace', close: 'Show original page',

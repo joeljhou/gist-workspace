@@ -93,7 +93,7 @@ async function run() {
     assert.deepEqual(await homeBall.evaluate(button => {
       const style = getComputedStyle(button);
       return [style.borderRadius, style.backgroundColor, style.opacity];
-    }), ['50%', 'rgb(255, 255, 255)', '0.7']);
+    }), ['50%', 'rgb(255, 255, 255)', '0.86']);
     await home.waitForFunction(() => {
       const icon = document.querySelector('#gist-workspace-launcher').shadowRoot.querySelector('img');
       return icon.naturalWidth > 0 || !icon.nextElementSibling.hidden;
@@ -358,7 +358,7 @@ async function checkPreferences(worker, library, home) {
   async function verifyMenus(english, orbVisible = true) {
     const expected = {
       [menuId]: english ? 'Show original page' : restoreLabel,
-      [selectionMenuId]: english ? 'Create Gist from selection' : '创建 Gist 代码',
+      [selectionMenuId]: english ? 'Create Gist from selection' : '从选区创建 Gist',
       'gist-workspace-launcher': english
         ? (orbVisible ? 'Hide Gist floating orb' : 'Show Gist floating orb')
         : (orbVisible ? '隐藏 Gist 悬浮球' : '显示 Gist 悬浮球'),
@@ -609,7 +609,7 @@ async function checkSelectionMenu(browser, worker, existingDraft) {
   assert.equal(await textbox(fromPage).inputValue(), selectionSample, 'Source whitespace and Unicode must survive browser normalization');
   assert.equal(await textbox(fromPage).evaluate(node => node.getRootNode().activeElement === node), true);
   assert.equal(fromPage.url(), 'https://gist.github.com/');
-  await fromPage.getByRole('radio', { name: 'Secret', exact: true }).check();
+  await fromPage.getByRole('radio', { name: '私密', exact: true }).check();
   await textbox(fromPage).fill(selectionSample + '// edited');
   assert.equal(await textbox(fromPage).inputValue(), selectionSample + '// edited');
 

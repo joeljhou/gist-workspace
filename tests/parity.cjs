@@ -336,7 +336,7 @@ async function run(mode) {
     await wrap.click();
     await shellTab.click();
     assert.equal(await wrap.getAttribute('aria-pressed'), 'false');
-    await page.getByRole('radio', { name: 'Secret', exact: true }).check();
+    await page.getByRole('radio', { name: '私密', exact: true }).check();
     await page.getByRole('button', { name: '创建 Gist', exact: true }).click();
     await page.locator('.detail-source').waitFor();
     assert.equal(isSecret, true);
@@ -620,7 +620,7 @@ async function checkBidirectionalRouting(page) {
   await page.getByRole('button', { name: '搜索公开 Gist', exact: true }).click();
   await page.getByRole('button', { name: '打开 Public result', exact: true }).waitFor();
   await page.locator('#library-sort summary').click();
-  await page.getByRole('menuitemradio', { name: '星标最多', exact: true }).click();
+  await page.getByRole('menuitemradio', { name: '收藏最多', exact: true }).click();
   await page.getByRole('button', { name: '打开 Public result', exact: true }).waitFor();
   await Promise.all([page.waitForURL(origin + '/search?q=fixture&s=stars&o=desc'), closeOrb().click()]);
   await openOrb().waitFor();
@@ -630,7 +630,7 @@ async function checkBidirectionalRouting(page) {
   await page.getByRole('heading', { name: '代码库', exact: true }).waitFor();
   await page.getByRole('button', { name: '打开 Public result', exact: true }).waitFor();
   assert.equal(await page.locator('#library-query').inputValue(), 'fixture');
-  assert.match(await page.locator('#library-sort summary').textContent(), /星标最多/);
+  assert.match(await page.locator('#library-sort summary').textContent(), /收藏最多/);
   await page.getByRole('button', { name: '清除搜索', exact: true }).click();
   await page.getByText('Language exhibit', { exact: true }).waitFor();
   await Promise.all([page.waitForURL(origin + '/discover'), closeOrb().click()]);
@@ -692,7 +692,7 @@ async function checkCard(page) {
   assert.deepEqual(await languages.allTextContents(), samples.map(([name]) => name));
   assert.equal(await tags.count(), 6);
   await choosePreference(page, 'en');
-  assert.equal(await toggle.textContent(), 'Less');
+  assert.equal(await toggle.textContent(), 'Show less');
   assert.equal(await page.locator('#library-count').textContent(), '1 gist');
   assert.equal(await page.locator('.card-stat').first().getAttribute('title'), 'Stars 0');
   assert.match(await card.locator('.card-meta time').getAttribute('title'), /^Created .+ · .+/);
@@ -778,7 +778,7 @@ async function checkCompactSettings(page, width, mobile) {
   const chip = page.locator('.chip-toggle').first();
   assert((await chip.boundingBox()).height >= 44);
   await chip.click();
-  assert.equal(await chip.textContent(), 'Less');
+  assert.equal(await chip.textContent(), 'Show less');
   assert(await nav.evaluate(el => el.closest('dialog').scrollWidth === innerWidth));
   await chip.click();
   await page.locator('.gw-main').hover();
