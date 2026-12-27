@@ -657,7 +657,7 @@
       const message = result.doc.querySelector('.flash-error, .flash-warn, .errors, [role="alert"].flash')?.textContent.trim();
       throw uiError(message || t('GitHub 未返回保存后的 Gist，请检查标题和文件名。', 'GitHub did not return the saved Gist. Check the title and filenames.'));
     }
-    return savedPath;
+    return { path: savedPath, result };
   }
 
   const host = document.createElement('div');
@@ -2150,13 +2150,66 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     detailCache.clear();
   }
 
+  const libraryDirty = new Set();
+
+  function markLibraryDirty(scope) {
+    if (scope) libraryDirty.add(scope);
+    else {
+      libraryDirty.add('mine');
+      libraryDirty.add('starred');
+    }
+    if (publicSearch) publicSearch.dirty = true;
+  }
+
+  function saveAffectsSort(scope) {
+    const sort = scope === 'starred' ? state.starredSort : state.personalSort;
+    return sort === 'updated-desc' || sort === 'updated-asc';
+  }
+
+  function updateListingSummaries(path, summary) {
+    const key = listingKey(path);
+    const apply = item => {
+      if (listingKey(item.path) !== key) return;
+      if (summary.title != null) item.title = summary.title;
+      if (summary.tags) item.tags = [...summary.tags];
+      if (summary.filename) item.filename = summary.filename;
+      if (summary.filenames) item.filenames = [...summary.filenames];
+      if (summary.languages) item.languages = [...summary.languages];
+      if (summary.fileCount) item.fileCount = summary.fileCount;
+      if (summary.date) item.date = summary.date;
+      if (summary.isPublic != null) item.isPublic = summary.isPublic;
+      if (summary.preview != null) item.preview = summary.preview;
+    };
+    for (const entry of libraryCache.values()) entry.items.forEach(apply);
+    publicSearch?.byPath.forEach(apply);
+    publicSearch?.results.forEach(result => result.items.forEach(apply));
+  }
+
+  function summaryFromSavedDetail(path, doc, files, description) {
+    const header = doc.querySelector('.gisthead') || doc.querySelector('main') || doc;
+    const parsed = readDescription(description || '');
+    return {
+      title: parsed.title,
+      tags: parsed.tags,
+      filename: files[0]?.name || '',
+      filenames: files.map(file => file.name),
+      languages: [...new Set(files.map(file => detectLanguage(file.name, file.content ?? file.visibleCode).name))],
+      fileCount: files.length,
+      date: header.querySelector('relative-time')?.getAttribute('datetime') || new Date().toISOString(),
+      isPublic: !secretLabel(header),
+      preview: files[0]?.visibleCode || files[0]?.content?.split('\n').slice(0, 10).join('\n') || '',
+    };
+  }
+
   function invalidateLibrary(scope) {
     if (scope !== 'starred') openedLanguages.clear();
     for (const [source, entry] of libraryCache) {
       if (scope && source !== scope) continue;
       abortListing(entry);
       libraryCache.delete(source);
+      libraryDirty.delete(source);
     }
+    if (!scope) libraryDirty.clear();
   }
 
   function pauseLibrary() {
@@ -2213,6 +2266,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     let entry = libraryCache.get(scope);
     if (force || entry?.sort !== sort) {
       if (force) openedLanguages.clear();
+      libraryDirty.delete(scope);
       reads.generation++;
       if (entry) abortListing(entry);
       entry = {
@@ -2223,6 +2277,15 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     } else {
       if (entry.controller.signal.aborted) entry.controller = new AbortController();
       if (resume && entry.seen.size) enrichListingItems(entry, entry.items.filter(enrichmentFailed), { resume });
+    }
+    if (libraryDirty.has(scope) && entry.baseStatus === 'complete') {
+      libraryDirty.delete(scope);
+      abortListing(entry);
+      entry.controller = new AbortController();
+      entry.baseStatus = 'idle';
+      entry.seen = new Set();
+      entry.paths = new Set();
+      entry.next = null;
     }
     if (entry.baseStatus !== 'reading' && entry.baseStatus !== 'complete') entry.promise = scanLibrary(entry);
     renderLoadedLibrary();
@@ -2255,6 +2318,34 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     publicSearch = undefined;
   }
 
+  function pausePublicRefine() {
+    clearTimeout(refineTimer);
+    refineTimer = undefined;
+    if (!publicSearch) return;
+    const active = publicSearch.scanning || publicSearch.pending.size || publicSearch.refinePaused;
+    abortListing(publicSearch);
+    publicSearch.controller = new AbortController();
+    publicSearch.pending = new Map();
+    publicSearch.scanning = false;
+    publicSearch.refinePaused = Boolean(active || refiningPublicSearch());
+  }
+
+  function cancelPublicRefine() {
+    if (!publicSearch) return;
+    pausePublicRefine();
+    publicSearch.refinePaused = false;
+    publicSearch.refineCancelled = true;
+    publicSearch.filterPage = 0;
+    renderLoadedLibrary();
+  }
+
+  function resumePublicRefine() {
+    if (!publicSearch) return;
+    publicSearch.refinePaused = false;
+    if (publicSearch.controller.signal.aborted) publicSearch.controller = new AbortController();
+    refinePublicResults();
+  }
+
   function libraryItems() {
     if (!usingPublicSearch()) return currentListing()?.items || [];
     if (!publicSearch) return [];
@@ -2284,7 +2375,9 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       const pending = requestPage(url, { signal, rank: priority.page, timeout: 20000 })
         .then(({ doc, url: responseUrl }) => {
           signal.throwIfAborted();
-          if (normalizedPathname(responseUrl.pathname) !== '/search') throw uiError(t('GitHub 未返回搜索结果。', 'GitHub did not return search results.'));
+          if (normalizedPathname(responseUrl.pathname) !== '/search' || !sameSemanticRequest(url, responseUrl)) {
+            throw uiError(t('GitHub 未返回搜索结果。', 'GitHub did not return search results.'));
+          }
           const seen = new Set();
           const items = [...doc.querySelectorAll('.gist-snippet')].map(listingItem).filter(item => {
             if (!item?.isPublic) return false;
@@ -2321,6 +2414,8 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     refineTimer = undefined;
     const request = publicSearch;
     if (!request || !refiningPublicSearch() || request.baseStatus === 'reading' || request.error) return;
+    if (request.refinePaused) return;
+    if (request.refineCancelled) return;
     if (state.languages.length || libraryFilterQuery()) enrichListingItems(request, request.byPath.values(), { foreground: true });
     if (request.scanning) return;
     if (request.results.size >= request.pages) {
@@ -2338,18 +2433,37 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     renderLoadedLibrary();
   }
 
+  function publicRefineActive(request) {
+    return request === publicSearch && refiningPublicSearch() && !request.refinePaused &&
+      !request.refineCancelled && state.open && state.view === 'library';
+  }
+
   async function scanPublicResults(request) {
-    if (request !== publicSearch || !refiningPublicSearch() || request.scanning || request.baseStatus === 'reading') return;
+    if (!publicRefineActive(request) || request.scanning || request.baseStatus === 'reading') return;
     request.scanning = true;
     request.refineError = '';
     renderLoadedLibrary();
+    let prefetch = null;
     try {
       for (let page = 1; page <= request.pages; page++) {
-        if (!refiningPublicSearch() || request !== publicSearch) break;
-        if (request.results.has(page)) continue;
-        const result = await readPublicPage(request, page);
-        if (request !== publicSearch || !refiningPublicSearch()) break;
-        if (state.languages.length || libraryFilterQuery()) enrichListingItems(request, result.items, { foreground: true });
+        if (!publicRefineActive(request)) break;
+        request.filterPage = page;
+        renderLoadedLibrary();
+        if (!request.results.has(page)) {
+          const pending = prefetch?.page === page ? prefetch.promise : readPublicPage(request, page);
+          prefetch = null;
+          await pending;
+        }
+        if (!publicRefineActive(request)) break;
+        const result = request.results.get(page);
+        if (page < request.pages && !request.results.has(page + 1) && !request.pending.has(page + 1)) {
+          const next = page + 1;
+          prefetch = { page: next, promise: readPublicPage(request, next) };
+          prefetch.promise.catch(() => {});
+        }
+        if (result && (state.languages.length || libraryFilterQuery())) {
+          enrichListingItems(request, result.items, { foreground: true });
+        }
         renderLoadedLibrary();
       }
     } catch (error) {
@@ -2369,9 +2483,13 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       publicSearch = {
         query: state.publicQuery, sort: state.publicSort, page, total: null, pages: 1,
         results: new Map(), byPath: new Map(), pending: new Map(), controller: new AbortController(),
+        filterPage: 0, refinePaused: false, refineCancelled: false, dirty: false,
       };
     }
     const request = publicSearch;
+    if (reuse) pausePublicRefine();
+    request.refinePaused = false;
+    request.refineCancelled = false;
     const load = Symbol();
     request.activeLoad = load;
     request.page = page;
@@ -2414,6 +2532,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
   function openScope(scope, query, sort) {
     const changed = scope !== state.scope;
     if (librarySource(scope) !== librarySource(state.scope)) pauseLibrary();
+    if (usingPublicSearch()) pausePublicRefine();
     if (changed) {
       mobileFiltersExpanded = false;
       stopPublicSearch();
@@ -2563,6 +2682,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       if (query.value === state.query) return;
       state.query = query.value;
       state.page = 1;
+      if (publicSearch) publicSearch.refineCancelled = false;
       renderLibraryResults();
       void refinePublicResults();
     }
@@ -2572,6 +2692,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       if (refreshingLibrary()) return;
       if (usingPublicSearch()) {
         openedLanguages.clear();
+        pausePublicRefine();
         void startPublicSearch(publicSearch?.page);
       } else void loadLibrary({ force: true });
     }, 'btn ghost icon refresh-button');
@@ -2609,6 +2730,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       state.page = 1;
       if (remote) {
         state.publicSort = value;
+        pausePublicRefine();
         void startPublicSearch();
       } else {
         if (starred) state.starredSort = value;
@@ -2623,6 +2745,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       visibility?.setValue('all');
       tag.value = '';
       renderLibraryResults();
+      if (publicSearch) publicSearch.refineCancelled = false;
       void refinePublicResults();
       query.focus({ preventScroll: true });
     }, 'btn ghost reset-filters');
@@ -2791,6 +2914,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       if (next === state.tag) return false;
       state.tag = next;
       state.page = 1;
+      if (publicSearch) publicSearch.refineCancelled = false;
       renderLibraryResults();
       void refinePublicResults();
       return true;
@@ -2942,6 +3066,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       checkbox.addEventListener('change', () => {
         state.languages = checkbox.checked ? [...state.languages, name] : state.languages.filter(value => value !== name);
         state.page = 1;
+        if (publicSearch) publicSearch.refineCancelled = false;
         renderLibraryResults();
         void refinePublicResults();
       });
@@ -3029,8 +3154,8 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     const visibility = remote ? 'all' : state.visibility;
     const refining = refiningPublicSearch();
     const items = libraryItems();
-    const scanning = refining && source && !source.error && (source.scanning || refineTimer !== undefined ||
-      (!source.refineError && source.results.size < source.pages));
+    const scanning = refining && source && !source.error && !source.refineCancelled && !source.refinePaused &&
+      (source.scanning || refineTimer !== undefined || (!source.refineError && source.results.size < source.pages));
     const loading = !source || source.baseStatus === 'reading' || scanning;
     const error = source?.error;
     results.dataset.baseStatus = source?.baseStatus || 'idle';
@@ -3128,7 +3253,10 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       message.append(button(t(...listing.resume), () => {
         if (!remote) void loadLibrary();
         else if (error) void startPublicSearch(source.page, { reuse: true });
-        else refinePublicResults();
+        else {
+          if (publicSearch) publicSearch.refineCancelled = false;
+          refinePublicResults();
+        }
       }));
       results.insertBefore(message, grid || null);
     }
@@ -3185,10 +3313,15 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       results.append(pager);
     }
     if (loading) {
-      const status = scanning ?
-        t('正在筛选 GitHub 搜索结果…', 'Filtering GitHub search results…') : remote ? t('正在搜索 GitHub Gist…', 'Searching GitHub Gist…') : t('正在读取 Gist…', 'Loading Gists…');
+      const page = source?.filterPage || 1;
+      const total = source?.pages || 1;
+      const status = scanning ? t(...listing.filterPage(page, total)) :
+        remote ? t('正在搜索 GitHub Gist…', 'Searching GitHub Gist…') : t('正在读取 Gist…', 'Loading Gists…');
       const pending = element('p', 'pending', status);
       pending.setAttribute('role', 'status');
+      if (scanning) {
+        pending.append(button(t(...listing.cancelFilter), () => cancelPublicRefine(), 'btn ghost cancel-filter'));
+      }
       results.prepend(pending);
     }
   }
@@ -3298,6 +3431,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
         state.page = 1;
         const search = shadow.getElementById('library-tag');
         search.value = state.tag ? '#' + tag : '';
+        if (publicSearch) publicSearch.refineCancelled = false;
         renderLibraryResults();
         void refinePublicResults();
         const toggle = main.querySelector('.library-filter-toggle');
@@ -3758,11 +3892,16 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     if (!usingPublicSearch()) void loadLibrary({ resume: true });
     render();
     if (!usingPublicSearch()) return;
+    if (publicSearch?.dirty) {
+      publicSearch.dirty = false;
+      void startPublicSearch(publicSearch.page, { reuse: true });
+      return;
+    }
     if (publicSearch?.query !== state.publicQuery || publicSearch.sort !== state.publicSort) void startPublicSearch();
     else if (publicSearch.baseStatus === 'failed') void startPublicSearch(publicSearch.page, { reuse: true });
     else {
       enrichListingItems(publicSearch, libraryItems().filter(enrichmentFailed), { resume: true });
-      refinePublicResults();
+      resumePublicRefine();
       renderLoadedLibrary();
     }
   }
@@ -4178,11 +4317,12 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     if (file >= 0) state.selection = file;
   }
 
-  async function openDetail(path, hint = null, { selection = 0, hash = '', edit = false } = {}) {
+  async function openDetail(path, hint = null, { selection = 0, hash = '', edit = false, display = null } = {}) {
     const match = path.match(gistPath);
     if (!match) return;
     if (reads.frozen || !state.open) return;
     if (state.view === 'library') state.libraryScroll = dialog.scrollTop;
+    pausePublicRefine();
     rememberDetail(state.detail);
     cancelDetail();
     const requestId = state.detailRequest;
@@ -4291,7 +4431,8 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
         editError = error;
         return null;
       }) : Promise.resolve(null);
-      const displayTask = requestPage(path, { signal }).then(value => {
+      const displayTask = (display && normalizedPathname(display.url.pathname) === normalizedPathname(path)
+        ? Promise.resolve(display) : requestPage(path, { signal })).then(value => {
         page = value;
         if (editable && (native || state.detail?.files?.length)) showDisplay(value);
         return value;
@@ -6256,22 +6397,29 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     state.saveError = '';
     state.saving = true;
     render();
-    let path;
+    let saved;
     try {
-      path = await saveGist(draft, description, files);
+      saved = await saveGist(draft, description, files);
     } catch (error) {
       state.saving = false;
       render();
       displaySaveError(errorMessage(error));
       return;
     }
+    const path = saved.path;
     state.saving = false;
     forgetDetail(path);
-    invalidateLibrary();
-    if (usingPublicSearch()) stopPublicSearch();
-    await openDetail(path, { isPublic: draft.isPublic }, { selection: state.selection });
-    inform(draft.path ? t('已保存到 GitHub Gist', 'Saved to GitHub Gist') : t('已在 GitHub 创建 Gist', 'Gist created on GitHub'));
-    await loadLibrary();
+    const created = !draft.path;
+    if (created) invalidateLibrary();
+    else {
+      const filesNow = nativePageFiles(saved.result.doc);
+      const detailsDescription = saved.result.doc.querySelector('.gist-content [itemprop="about"], .gist-content .gist-description, .gist-description');
+      updateListingSummaries(path, summaryFromSavedDetail(path, saved.result.doc, filesNow, detailsDescription?.textContent?.trim() || description));
+      if (saveAffectsSort('mine') || saveAffectsSort('starred')) invalidateLibrary();
+      else markLibraryDirty();
+    }
+    await openDetail(path, { isPublic: draft.isPublic }, { selection: state.selection, display: saved.result });
+    inform(created ? t('已在 GitHub 创建 Gist', 'Gist created on GitHub') : t('已保存到 GitHub Gist', 'Saved to GitHub Gist'));
   }
 
   platform.watchSetting(wordWrapSetting, value => setWordWrap(value !== false));

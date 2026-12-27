@@ -36,6 +36,8 @@
     rawFailed: ['这个文件的 Raw 未能加载。', 'Raw content for this file could not be loaded.'],
     loadFiles: count => [`加载其余 ${count} 个文件`, `Load ${count} remaining files`],
     resume: ['继续加载', 'Resume loading'],
+    filterPage: (page, total) => [`正在筛选第 ${page}/${total} 页`, `Filtering page ${page} of ${total}`],
+    cancelFilter: ['取消筛选', 'Cancel filtering'],
     progress(pending, failed) {
       return [
         '语言 · ' + [pending && `待补全 ${pending} 条`, failed && `失败 ${failed} 条`].filter(Boolean).join('，'),

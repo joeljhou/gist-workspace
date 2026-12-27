@@ -1,0 +1,234 @@
+const assert = require('node:assert/strict');
+const { EventEmitter, once } = require('node:events');
+
+const origin = 'https://gist.github.com';
+const profile = '/tester';
+const html = (body, account = 'tester') =>
+  `<!doctype html><meta charset="utf-8"><meta name="user-login" content="${account}"><title>Test</title><body>${body}</body>`;
+const row = (path, count = 1, name = 'main.js', secret = false, description = '') => `<div class="gist-snippet">
+  <div class="gist-snippet-meta"><a href="${path}"><strong class="css-truncate-target">${name}</strong></a>
+    ${description ? `<span class="f6 color-fg-muted">${description}</span>` : ''}
+    <relative-time datetime="2026-01-10T09:20:00Z"></relative-time>
+    <a href="${path}"><svg class="octicon-code-square"></svg>${count} files</a>
+    ${secret ? '<span class="Label">Secret</span>' : ''}</div>
+  <span class="blob-code-inner">42</span></div>`;
+const files = (path, ...names) => names.map(name => {
+  const [filename, code] = Array.isArray(name) ? name : [name, '42'];
+  return `<div class="file"><div class="file-info"><a href="#file-${filename}">${filename}</a></div>
+    <a href="${path}/raw/${filename}">Raw</a><div class="blob-code-inner">${code}</div></div>`;
+}).join('');
+const token = '<input name="authenticity_token" value="fixture">';
+const editForm = (path, description, ...names) => `<form method="post" action="${path}">${token}
+  <input name="gist[description]" value="${description}"><div class="js-gist-files">${
+    names.map(name => {
+      const [filename, code] = Array.isArray(name) ? name : [name, '42'];
+      return `<div class="js-gist-file"><input class="js-gist-filename" value="${filename}">
+      <textarea class="js-blob-contents">${code}</textarea></div>`;
+    }).join('')}</div></form>`;
+const displayPage = (path, description, ...names) =>
+  `<div class="gisthead"><relative-time datetime="2026-02-01T00:00:00Z"></relative-time>
+    <div class="gist-description">${description}</div>
+    <a href="${path}/edit">Edit</a></div>${files(path, ...names)}
+    <form method="post" action="${path}/star">${token}</form>`;
+
+async function fixture(browser, mount, run, { host = '', start = profile } = {}) {
+  const page = await browser.newPage();
+  page.setDefaultTimeout(8000);
+  const errors = [];
+  const replies = new Map();
+  const calls = [];
+  const arrivals = new EventEmitter();
+  page.on('pageerror', error => errors.push(error.message));
+  const serve = (path, response) => replies.set(path, response);
+  const count = (path, method) => calls.filter(call => call.path === path && (!method || call.method === method)).length;
+  const hold = path => {
+    let release;
+    serve(path, new Promise(resolve => { release = resolve; }));
+    return release;
+  };
+  await page.route('**/*', async route => {
+    const request = route.request();
+    const url = new URL(request.url());
+    const path = url.pathname + url.search;
+    if (url.origin !== origin && url.hostname !== 'gist.githubusercontent.com') return route.fulfill({ status: 404 });
+    if (request.isNavigationRequest()) {
+      const nav = replies.get('NAV' + url.pathname + url.search) || replies.get('NAV' + url.pathname) || replies.get('NAV') || host;
+      return route.fulfill({ contentType: 'text/html', body: typeof nav === 'string' && nav ? html(nav) : html('') });
+    }
+    calls.push({ path, method: request.method(), time: performance.now() });
+    arrivals.emit(path);
+    arrivals.emit(url.pathname);
+    const reply = await (replies.get(request.method() + ' ' + path) ?? replies.get(path) ?? replies.get(url.pathname));
+    if (reply && typeof reply === 'object' && !(reply instanceof Promise) && reply.redirect) {
+      const location = reply.redirect.startsWith('http') ? reply.redirect : origin + reply.redirect;
+      return route.fulfill({ status: reply.status || 303, headers: { location }, body: '' });
+    }
+    if (typeof reply === 'object' && reply?.body !== undefined) return route.fulfill(reply);
+    if (typeof reply === 'string') return route.fulfill({ contentType: 'text/html', body: html(reply) });
+    if (typeof reply === 'number') return route.fulfill({ status: reply, body: 'Unavailable' });
+    return route.fulfill({ status: 404, body: 'Unavailable' });
+  });
+  const card = path => page.locator(`.card[data-path="${path}"]`);
+  const open = () => page.locator('.gw-main[aria-pressed="false"]').click();
+  const close = () => page.locator('.gw-main[aria-pressed="true"]').click();
+  const arrival = path => once(arrivals, path, { signal: AbortSignal.timeout(8000) }).catch(error => {
+    throw new Error('Missing request ' + path, { cause: error });
+  });
+  try {
+    await page.goto(origin + start);
+    if (mount) await mount(page);
+    await run({ page, serve, hold, count, calls, card, open, close, arrivals, arrival });
+    assert.deepEqual(errors, []);
+  } finally {
+    await page.close();
+  }
+}
+
+async function checkPublicSearchCurrentPage({ page, serve, open, card, count }) {
+  const first = '/other/aaa01';
+  const second = '/other/aaa02';
+  const secret = '/other/bad01';
+  serve(profile, row(profile + '/c0ffee'));
+  serve('/search?q=demo', `<h2>2 gist results</h2><div class="pagination"><i data-total-pages="2"></i></div>` +
+    row(first, 1, 'one.js') + row(secret, 1, 'secret.js', true));
+  serve('/search?q=demo&p=2', row(second, 1, 'two.js'));
+  serve(first, files(first, 'one.js'));
+  serve(first + '/raw/one.js', { contentType: 'text/plain', body: '42' });
+  await open();
+  await page.getByRole('button', { name: '代码库', exact: true }).click();
+  await page.locator('#library-query').fill('demo');
+  await page.getByRole('button', { name: '搜索公开 Gist', exact: true }).click();
+  await card(first).waitFor();
+  await page.waitForTimeout(250);
+  assert.equal(count('/search?q=demo'), 1);
+  assert.equal(count('/search?q=demo&p=2'), 0, 'Default public search must stay on the current page');
+  assert.equal(await card(secret).count(), 0);
+  assert.equal(await card(second).count(), 0);
+}
+
+async function checkPublicSearchFilterScan({ page, serve, hold, open, card, count, arrival }) {
+  const first = '/other/bbb01';
+  const second = '/other/bbb02';
+  const third = '/other/bbb03';
+  serve(profile, row(profile + '/c0ffee'));
+  serve('/search?q=scan', `<h2>3 gist results</h2><div class="pagination"><i data-total-pages="3"></i></div>` +
+    row(first, 2, 'one.js'));
+  serve(first, files(first, 'one.js', 'extra.py'));
+  const pageTwo = hold('/search?q=scan&p=2');
+  const pageThree = hold('/search?q=scan&p=3');
+  serve(second, files(second, 'two.go'));
+  serve(third, files(third, 'three.rs'));
+  await open();
+  await page.getByRole('button', { name: '代码库', exact: true }).click();
+  await page.locator('#library-query').fill('scan');
+  await page.getByRole('button', { name: '搜索公开 Gist', exact: true }).click();
+  await card(first).waitFor();
+  await page.locator('#language-facet-label').click();
+  await Promise.all([arrival('/search?q=scan&p=2'), page.locator('#language-list input[data-language="Python"]').check()]);
+  await page.locator('.pending').filter({ hasText: '正在筛选第 2/3 页' }).waitFor();
+  await page.getByRole('button', { name: '取消筛选', exact: true }).waitFor();
+  assert.equal(count('/search?q=scan&p=3'), 0, 'Prefetch at most one page ahead');
+  pageTwo(row(second, 1, 'two.go'));
+  await arrival('/search?q=scan&p=3');
+  await page.locator('.pending').filter({ hasText: '正在筛选第 3/3 页' }).waitFor();
+  pageThree(row(third, 1, 'three.rs'));
+  await card(first).waitFor();
+}
+
+async function checkPublicSearchCancelAndDetail({ page, serve, hold, open, card, count, arrival }) {
+  const first = '/other/ccc01';
+  const second = '/other/ccc02';
+  serve(profile, row(profile + '/c0ffee'));
+  serve('/search?q=hold', `<h2>3 gist results</h2><div class="pagination"><i data-total-pages="3"></i></div>` +
+    row(first, 1, 'one.js'));
+  serve(first, files(first, 'one.js'));
+  serve(first + '/raw/one.js', { contentType: 'text/plain', body: '42' });
+  const pageTwo = hold('/search?q=hold&p=2');
+  serve('/search?q=hold&p=3', row(second, 1, 'two.js'));
+  const aborted = path => page.waitForEvent('requestfailed', request =>
+    request.url() === origin + path && /ABORTED/.test(request.failure().errorText));
+  await open();
+  await page.getByRole('button', { name: '代码库', exact: true }).click();
+  await page.locator('#library-query').fill('hold');
+  await page.getByRole('button', { name: '搜索公开 Gist', exact: true }).click();
+  await card(first).waitFor();
+  await page.locator('#library-query').fill('one');
+  await Promise.all([arrival('/search?q=hold&p=2'), page.getByText(/正在筛选第/).waitFor()]);
+  await Promise.all([aborted('/search?q=hold&p=2'), page.getByRole('button', { name: '取消筛选', exact: true }).click()]);
+  pageTwo(row(second, 1, 'two.js'));
+  await page.waitForTimeout(200);
+  assert.equal(count('/search?q=hold&p=3'), 0, 'Cancel must stop incremental paging');
+  assert.equal(await page.getByRole('button', { name: '取消筛选', exact: true }).count(), 0);
+
+  const held = hold('/search?q=hold&p=2');
+  await page.locator('#library-query').fill('one.js');
+  await arrival('/search?q=hold&p=2');
+  await Promise.all([aborted('/search?q=hold&p=2'), card(first).locator('.card-title').click()]);
+  held(row(second, 1, 'two.js'));
+  await page.locator('.detail-editor, .detail-source, .back').first().waitFor();
+  const beforeReturn = count('/search?q=hold&p=2');
+  await page.locator('.back').click();
+  await arrival('/search?q=hold&p=2');
+  assert(count('/search?q=hold&p=2') >= beforeReturn, 'Returning from detail resumes incremental paging');
+}
+
+async function checkSaveReuse({ page, serve, open, card, count, calls }) {
+  const path = profile + '/c0ffee';
+  serve(profile, row(path, 1, 'main.js', false, 'Old title'));
+  serve(path, displayPage(path, 'Old title', 'main.js'));
+  serve(path + '/edit', editForm(path, 'Old title', 'main.js'));
+  serve('POST ' + path, displayPage(path, 'New title', ['main.js', 'saved()']));
+  await open();
+  await card(path).waitFor();
+  await card(path).locator('.card-title').click();
+  await page.locator('.detail-editor').waitFor();
+  await page.getByRole('button', { name: '编辑', exact: true }).click();
+  await page.getByRole('button', { name: '保存修改', exact: true }).waitFor();
+  serve(path, displayPage(path, 'New title', ['main.js', 'saved()']));
+  serve(profile, row(path, 1, 'main.js', false, 'New title'));
+  const displayGets = () => calls.filter(call => call.path === path && call.method === 'GET').length;
+  const profileGets = () => calls.filter(call => call.path === profile && call.method === 'GET').length;
+  const beforeDisplay = displayGets();
+  const beforeProfile = profileGets();
+  await page.locator('.editor-input').fill('saved()');
+  await page.getByRole('button', { name: '保存修改', exact: true }).click();
+  await page.getByText('已保存到 GitHub Gist', { exact: true }).waitFor();
+  await page.locator('.detail-editor').waitFor();
+  const afterSaveDisplay = displayGets();
+  assert.equal(afterSaveDisplay, beforeDisplay, 'Save must reuse the validated POST display document');
+  assert.equal(profileGets(), beforeProfile, 'Save must not rescan the library immediately');
+  await page.locator('.back').click();
+  await card(path).waitFor();
+  await page.getByText('New title', { exact: true }).waitFor();
+  assert(profileGets() > beforeProfile, 'Returning to the list revalidates the dirty library');
+}
+
+async function checkDeleteInvalidates({ page, serve, open, card, count }) {
+  const path = profile + '/c0ffee';
+  serve(profile, row(path, 1, 'main.js'));
+  serve(path, displayPage(path, 'Gone', 'main.js') +
+    `<form method="post" action="${path}">${token}<input name="_method" value="delete"></form>`);
+  serve(path + '/edit', editForm(path, 'Gone', 'main.js'));
+  serve('POST ' + path, 'deleted');
+  await open();
+  await card(path).locator('.card-title').click();
+  await page.locator('.detail-editor').waitFor();
+  await page.getByLabel('更多 Gist 操作', { exact: true }).waitFor();
+  const before = count(profile);
+  serve(path, 404);
+  serve(profile, '');
+  await page.getByLabel('更多 Gist 操作', { exact: true }).click();
+  await page.getByRole('button', { name: '删除 Gist', exact: true }).click();
+  await page.getByRole('button', { name: '确认删除', exact: true }).click();
+  await page.getByRole('heading', { name: '我的 Gist', exact: true }).waitFor();
+  assert(count(profile) > before, 'Delete must refresh the library immediately');
+}
+
+module.exports = async function checkPhase2Rest(browser, mount) {
+  await fixture(browser, mount, checkPublicSearchCurrentPage);
+  await fixture(browser, mount, checkPublicSearchFilterScan);
+  await fixture(browser, mount, checkPublicSearchCancelAndDetail);
+  await fixture(browser, mount, checkSaveReuse);
+  await fixture(browser, mount, checkDeleteInvalidates);
+  console.log('PASS phase2-rest: P1-5 search paging and save convergence');
+};

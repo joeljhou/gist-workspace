@@ -10,6 +10,7 @@ const checkCommentRaces = require('./comment-races.cjs');
 const checkListing = require('./listing.cjs');
 const checkReviewFixes = require('./review-fixes.cjs');
 const checkDetailPerf = require('./detail-perf.cjs');
+const checkPhase2Rest = require('./phase2-rest.cjs');
 const samples = require('./language-samples.json');
 
 const origin = 'https://gist.github.com';
@@ -577,6 +578,7 @@ async function run(mode) {
     await checkListing(browser);
     await checkReviewFixes(browser);
     await checkDetailPerf(browser);
+    await checkPhase2Rest(browser);
 
     const external = await browser.newPage();
     await external.goto('https://other.test/');
