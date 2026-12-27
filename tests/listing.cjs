@@ -6,6 +6,7 @@ const profile = '/tester';
 const html = body => `<!doctype html><meta charset="utf-8"><meta name="user-login" content="tester"><title>Test</title><body>${body}</body>`;
 const row = (path, count = 2, name = 'main.js', secret = false) => `<div class="gist-snippet">
   <div class="gist-snippet-meta"><a href="${path}"><strong class="css-truncate-target">${name}</strong></a>
+    <relative-time datetime="2026-01-10T09:20:00Z"></relative-time>
     <a href="${path}"><svg class="octicon-code-square"></svg>${count} files</a>
     ${secret ? '<span class="Label">Secret</span>' : ''}</div>
   <span class="blob-code-inner">42</span></div>`;
@@ -153,7 +154,7 @@ async function checkIdentity({ page, serve, hold, open, card, count, waitFor }, 
   if (mode === 'enrichment') serve(path, wrong);
   if (mode === 'display') serve(path, signedOut);
   if (mode === 'edit') serve(path + '/edit', wrong);
-  if (mode === 'subscription') serve(path + '/subscription', signedOut);
+  if (mode === 'subscription') serve(path + '/subscription', wrong);
   if (mode === 'search') serve('/search?q=example', wrong);
   const cancelled = !['list', 'search', 'enrichment'].includes(mode) &&
     page.waitForEvent('requestfailed', request => request.url() === origin + sibling);

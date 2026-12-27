@@ -3,6 +3,7 @@ const path = require('node:path');
 const { chromium } = require(process.env.GIST_PLAYWRIGHT || 'playwright');
 const checkCommentRaces = require('./comment-races.cjs');
 const checkListing = require('./listing.cjs');
+const checkReviewFixes = require('./review-fixes.cjs');
 
 const userscriptPath = path.join(__dirname, '../dist/gist-workspace.user.js');
 const deletedHelperText = '隐藏后，可在扩展或油猴菜单中选择「显示 Gist 悬浮球」。';
@@ -384,6 +385,7 @@ async function run() {
     await checkCommentDraftLifecycle(browser);
     await checkCommentRaces(browser, page => mountUserscript(page, [['locale', 'zh-CN']]));
     await checkListing(browser, page => mountUserscript(page, [['locale', 'zh-CN']]));
+    await checkReviewFixes(browser, page => mountUserscript(page, [['locale', 'zh-CN']]));
     console.log('PASS userscript: English detection, GM menu updates, unified control panel, orb visibility sync, draft fidelity, live confirmation, native title restoration, comment draft lifecycle/GC and bidirectional URL routing.');
   } finally {
     await browser.close();
@@ -494,7 +496,10 @@ async function checkCommentDraftLifecycle(browser) {
     let body = docHtml('<h1>Native</h1>');
     if (url.pathname === '/tester') body = listHtml();
     else if (url.pathname === '/tester/c0ffee1') {
-      const items = posted.map((_, index) => `<div id="gistcomment-${index + 1}" class="js-comment-container"><div class="comment-body">Posted ${index + 1}</div></div>`).join('');
+      const items = posted.map((body, index) => {
+        const text = new URLSearchParams(body).get('comment[body]') || '';
+        return `<div id="gistcomment-${index + 1}" class="js-comment-container"><a class="author">${servedLogin}</a><div class="comment-body">${text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('\n', '<br>')}</div></div>`;
+      }).join('');
       body = gistDetail('/tester/c0ffee1', 'Comment fixture 1', 'first.js', items);
     } else if (url.pathname === '/tester/c0ffee1/edit') body = gistEdit('/tester/c0ffee1', 'Comment fixture 1', 'first.js');
     else if (url.pathname === '/tester/c0ffee2') body = gistDetail('/tester/c0ffee2', 'Comment fixture 2', 'second.js');
@@ -625,7 +630,7 @@ async function checkCommentDraftLifecycle(browser) {
 
     // 7. Submitting comment clears draft and stays empty after same-page close/reopen.
     await page.getByRole('button', { name: '发表评论', exact: true }).click();
-    await page.getByText('Posted 1', { exact: true }).waitFor();
+    await page.locator('.comment').getByText('Unsent plain comment').waitFor();
     assert.equal(await commentBox().inputValue(), '');
     await closeOrb().click();
     await openOrb().waitFor();

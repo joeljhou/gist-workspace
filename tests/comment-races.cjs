@@ -45,7 +45,7 @@ module.exports = async function checkCommentRaces(browser, mount) {
     return route.fulfill({ contentType: 'text/html', body: `<!doctype html><meta charset="utf-8">
       <meta name="user-login" content="${login}"><title>Third party</title>
       <main class="gist-content"><div class="file"><a href="${raw}">Raw</a></div>
-      ${items.map((_, i) => `<div class="js-comment-container"><div class="comment-body">Posted ${i + 1}</div></div>`).join('')}
+      ${items.map((body, i) => `<div id="gistcomment-${i + 1}" class="js-comment-container"><a class="author">${login}</a><div class="comment-body">${body.replaceAll('&', '&amp;').replaceAll('<', '&lt;')}</div></div>`).join('')}
       <form method="post" action="${path}/comments"><input name="authenticity_token" value="fixture">
       <file-attachment data-upload-policy-url="${policy}"><input class="js-data-upload-policy-url-csrf" value="policy">
       <input type="file"><textarea name="comment[body]"></textarea></file-attachment></form></main>` });
@@ -56,12 +56,15 @@ module.exports = async function checkCommentRaces(browser, mount) {
     let release;
     delays.set(path, new Promise(resolve => { release = resolve; }));
     const [request] = await Promise.all([page.waitForRequest(origin + path), action()]);
-    return async (status = 200) => {
+    const finish = async (status = 200) => {
       const reply = page.waitForResponse(response => response.request() === request);
       release(status);
       assert.equal((await reply).status(), path === upload ? 204 : status);
       await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     };
+    finish.release = (status = 200) => release(status);
+    finish.request = request;
+    return finish;
   }
 
   const form = page.locator('.comment-form');
@@ -123,6 +126,7 @@ module.exports = async function checkCommentRaces(browser, mount) {
     // A → B → B, even though the host document continues to say A.
     await box.fill('Private to Alice');
     const oldUpload = await pause(upload, () => attach('alice.png'));
+    const uploadAborted = page.waitForEvent('requestfailed', request => request === oldUpload.request);
     await close();
     viewer = 'bob';
     const confirmBob = await pause(gist, open);
@@ -130,7 +134,8 @@ module.exports = async function checkCommentRaces(browser, mount) {
     await confirmBob();
     await frozen.waitFor();
     assert.equal(await form.count(), 0);
-    await oldUpload();
+    assert.match((await uploadAborted).failure().errorText, /ABORTED/);
+    oldUpload.release();
     await close();
     await open();
     await frozen.waitFor();
@@ -186,7 +191,7 @@ module.exports = async function checkCommentRaces(browser, mount) {
     const accepted = await submit('Accepted while closed');
     await accepted();
     await open();
-    await page.getByText('Posted 1', { exact: true }).waitFor();
+    await page.getByText('Accepted while closed', { exact: true }).waitFor();
     assert.equal(await box.inputValue(), '', 'The accepted draft must be cleared even without its original detail object');
     assert.equal(await send.isDisabled(), true);
     await form.evaluate(node => node.requestSubmit());
@@ -218,7 +223,7 @@ module.exports = async function checkCommentRaces(browser, mount) {
     assert.equal(await send.isEnabled(), true);
     const retry = await pause(comments, () => send.click());
     await retry();
-    await page.getByText('Posted 3', { exact: true }).waitFor();
+    await page.getByText('Try again', { exact: true }).waitFor();
     assert.equal(await box.inputValue(), '');
 
     const failedClosed = await submit('Offline draft');
@@ -275,11 +280,13 @@ module.exports = async function checkCommentRaces(browser, mount) {
     await changePath(gist);
     await open();
     const otherAccount = await submit('Alice post');
+    const postAborted = page.waitForEvent('requestfailed', request => request === otherAccount.request);
     viewer = 'bob';
     await open();
     await frozen.waitFor();
     assert.equal(await form.count(), 0);
-    await otherAccount();
+    assert.match((await postAborted).failure().errorText, /ABORTED/);
+    otherAccount.release();
     await freshDocument();
     assert.equal(await box.inputValue(), '');
     await box.fill('Bob replacement');

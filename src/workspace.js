@@ -55,7 +55,7 @@
     return t(count + ' 个评论', count + (count === 1 ? ' comment' : ' comments'));
   }
 
-  const login = document.querySelector('meta[name="user-login"]')?.content;
+  const login = document.querySelector('meta[name="user-login"]')?.content?.trim();
   const profilePath = '/' + login;
   const starredPath = profilePath + '/starred';
   const avatarUrl = [...document.querySelectorAll('img.avatar')].find(img => img.alt === '@' + login)?.src ||
@@ -150,6 +150,58 @@
     return Object.assign(uiError(message), { kind }, extra);
   }
 
+  function normalizeLogin(value) {
+    return String(value || '').trim().toLowerCase();
+  }
+
+  function sameLogin(left, right) {
+    return Boolean(normalizeLogin(left)) && normalizeLogin(left) === normalizeLogin(right);
+  }
+
+  function hostLogin() {
+    return document.querySelector('meta[name="user-login"]')?.content;
+  }
+
+  function documentLogin(doc) {
+    return doc?.querySelector('meta[name="user-login"]')?.content;
+  }
+
+  function viewerMismatch(value) {
+    return Boolean(login) && normalizeLogin(value) !== normalizeLogin(login);
+  }
+
+  function assertHostViewer() {
+    if (!login || reads.frozen) return;
+    if (viewerMismatch(hostLogin() || '')) {
+      freezeWorkspace();
+      throw readError('identity', t(...listing.changed));
+    }
+  }
+
+  function listingKey(path) {
+    return path ? normalizedPathname(path) : '';
+  }
+
+  const semanticQueryKeys = ['q', 'p', 's', 'o', 'page', 'since', 'direction', 'sort'];
+
+  function semanticParam(url, key) {
+    const value = url.searchParams.get(key);
+    if (value == null || value === '') {
+      if (key === 'page' || key === 'p') return '1';
+      if (normalizedPathname(url.pathname) !== '/search') {
+        if (key === 'sort') return 'created';
+        if (key === 'direction') return 'desc';
+      }
+      return '';
+    }
+    return key === 'q' ? value.trim() : value;
+  }
+
+  function sameSemanticRequest(requested, actual) {
+    return normalizedPathname(requested.pathname) === normalizedPathname(actual.pathname) &&
+      semanticQueryKeys.every(key => semanticParam(requested, key) === semanticParam(actual, key));
+  }
+
   function checkResponse(response) {
     const { status } = response;
     if (status === 429) {
@@ -163,6 +215,21 @@
       throw readError('auth', t(...listing.denied(status)), { status });
     }
     if (!response.ok) throw readError('http', t('GitHub Gist 返回 HTTP ' + status + '。', 'GitHub Gist returned HTTP ' + status + '.'), { status });
+  }
+
+  function confirmDocumentViewer(doc, { fragment = false, required = true } = {}) {
+    const viewer = documentLogin(doc);
+    if (reads.frozen) {
+      throw readError('identity', t(...listing.changed));
+    }
+    if (viewer != null && String(viewer).trim() && viewerMismatch(viewer)) {
+      freezeWorkspace();
+      throw readError('identity', t(...listing.changed));
+    }
+    if (required && !fragment && viewerMismatch(viewer || '')) {
+      freezeWorkspace();
+      throw readError('identity', t(...listing.changed));
+    }
   }
 
   function scheduleReads() {
@@ -273,30 +340,29 @@
 
   async function readDocument(url, signal, options = {}) {
     if (reads.frozen) throw readError('identity', t(...listing.changed));
+    const { fragment = false, headers, ...fetchOptions } = options;
     const response = await fetch(url, {
-      cache: 'no-store', mode: 'same-origin', credentials: 'same-origin', signal, ...options,
+      cache: 'no-store', mode: 'same-origin', credentials: 'same-origin', signal, headers, ...fetchOptions,
     });
     signal.throwIfAborted();
-    checkResponse(response);
+    if (response.status === 429) checkResponse(response);
     const finalUrl = sameSite(response.url);
     const html = await response.text();
     signal.throwIfAborted();
     const doc = new DOMParser().parseFromString(html, 'text/html');
-    if (reads.frozen || (doc.querySelector('meta[name="user-login"]')?.content || '') !== (login || '')) {
-      freezeWorkspace();
-      throw readError('identity', t(...listing.changed));
-    }
+    confirmDocumentViewer(doc, { fragment, required: response.ok });
+    checkResponse(response);
     // Creation follows a 303 to a newly assigned Gist. saveGist validates it.
-    if (options.method !== 'POST' && normalizedPathname(finalUrl.pathname) !== normalizedPathname(url.pathname)) {
+    if (fetchOptions.method !== 'POST' && !sameSemanticRequest(url, finalUrl)) {
       throw readError('path', t(...listing.unexpected));
     }
     return { doc, url: finalUrl };
   }
 
-  function requestPage(path, { headers, ...options } = {}) {
+  function requestPage(path, { headers, fragment, ...options } = {}) {
     const url = sameSite(path);
-    const key = [login, reads.generation, normalizedPathname(url.pathname), url.search].join('|');
-    return scheduleRead(signal => readDocument(url, signal, { headers }), { ...options, key });
+    const key = [login, reads.generation, fragment ? 'fragment' : 'page', normalizedPathname(url.pathname), url.search].join('|');
+    return scheduleRead(signal => readDocument(url, signal, { headers, fragment }), { ...options, key });
   }
 
   function secretLabel(container) {
@@ -317,18 +383,22 @@
       .slice(0, 10).map(line => line.textContent.trim()).join('\n');
     const preview = code || markdown || row.querySelector('.blob')?.textContent.trim().slice(0, 850) || '';
     const count = suffix => meta.querySelector('a[href$="' + suffix + '"]')?.textContent.trim().split(/\s+/)[0] || '0';
-    const previous = openedLanguages.get(normalizedPathname(path));
     const fileCount = Number.parseInt(meta.querySelector('a:has(.octicon-code-square)')?.textContent.trim(), 10) || 1;
-    const known = previous?.filenames.length === fileCount && previous.filenames.includes(filename) ? previous : null;
+    const date = meta.querySelector('relative-time')?.getAttribute('datetime');
+    const previous = openedLanguages.get(normalizedPathname(path));
+    const sameFiles = previous?.filenames.length === fileCount && previous.filenames.includes(filename);
+    const versioned = Boolean(date && previous?.date && previous.date === date);
+    const known = sameFiles && (versioned || (!date && !previous?.date)) ? previous : null;
+    const provisional = Boolean(known && !versioned);
     return {
       ...summary, path, owner: match[1], filename,
       avatar: [...row.querySelectorAll('img.avatar, img.avatar-user')].find(img =>
         img.alt.toLowerCase() === '@' + match[1].toLowerCase())?.getAttribute('src'),
       languages: known?.languages || [detectLanguage(filename, preview).name],
       filenames: known?.filenames || [filename],
-      fileCount, enrichmentStatus: fileCount > 1 && !known ? 'notRequested' : 'complete',
+      fileCount, enrichmentStatus: fileCount > 1 && !known ? 'notRequested' : (provisional ? 'provisional' : 'complete'),
       isPublic: !secretLabel(meta),
-      date: meta.querySelector('relative-time')?.getAttribute('datetime'),
+      date,
       preview,
       stars: count('/stargazers'), forks: count('/forks'), comments: count('#comments'),
     };
@@ -348,13 +418,13 @@
     const next = [...doc.querySelectorAll('a[rel="next"], .pagination a, .paginate-container a, a[href*="page="], a[href*="since="]')]
       .map(link => ({ link, target: link.hasAttribute('href') && URL.parse(link.getAttribute('href'), url) }))
       .find(({ link, target }) => {
-        if (!target || target.origin !== location.origin || target.pathname !== root) return false;
+        if (!target || target.origin !== location.origin || normalizedPathname(target.pathname) !== normalizedPathname(root)) return false;
         if (target.searchParams.has('page')) return Number(target.searchParams.get('page')) === page + 1;
         const label = link.getAttribute('aria-label') || link.textContent.trim();
         const forward = direction === 'asc' ? /next|newer/i : /next|older/i;
         return link.rel === 'next' || forward.test(label);
       })?.target.href;
-    const items = rows.map(listingItem).filter(item => item && (scope === 'starred' || item.owner.toLowerCase() === login.toLowerCase()));
+    const items = rows.map(listingItem).filter(item => item && (scope === 'starred' || sameLogin(item.owner, login)));
     return { items, next };
   }
 
@@ -374,19 +444,22 @@
   const listingJobs = new WeakMap();
   // Only names and language labels, never the detail, raw files or form tokens.
   const openedLanguages = new Map();
+  const cardHighlightCache = new Map();
 
-  function backfillLanguages(path, files) {
+  function backfillLanguages(path, files, date = '') {
     const key = normalizedPathname(path);
     const summary = {
       filenames: files.map(file => file.name),
       languages: [...new Set(files.map(file => detectLanguage(file.name, file.content ?? file.visibleCode).name))],
+      date: date || '',
     };
     if (!openedLanguages.has(key) && openedLanguages.size >= 200) openedLanguages.delete(openedLanguages.keys().next().value);
     openedLanguages.set(key, summary);
     const fill = item => {
       if (normalizedPathname(item.path) !== key || item.fileCount > files.length) return;
+      if (item.date && summary.date && item.date !== summary.date) return;
       listingJobs.get(item)?.controller.abort();
-      Object.assign(item, summary, { enrichmentStatus: 'complete', enrichmentError: null });
+      Object.assign(item, summary, { enrichmentStatus: summary.date && item.date === summary.date ? 'complete' : 'provisional', enrichmentError: null });
     };
     for (const entry of libraryCache.values()) entry.items.forEach(fill);
     publicSearch?.byPath.forEach(fill);
@@ -576,7 +649,7 @@
     }
     const savedPath = result.url.pathname.replace(/\/$/, '');
     const match = savedPath.match(gistPath);
-    if (!match || match[1].toLowerCase() !== login.toLowerCase() ||
+    if (!match || !sameLogin(match[1], login) ||
         (draft.path && savedPath !== draft.path) ||
         ![...result.doc.querySelectorAll('a[href]')].some(a => a.getAttribute('href') === savedPath + '/edit')) {
       const message = result.doc.querySelector('.flash-error, .flash-warn, .errors, [role="alert"].flash')?.textContent.trim();
@@ -622,6 +695,8 @@
   function disposeEditorObserver() {
     editorResizeObserver?.disconnect();
     editorResizeObserver = undefined;
+    clearTimeout(editorHighlightTimer);
+    editorHighlightTimer = undefined;
   }
 
   function disposeTabOverflowWatchers() {
@@ -1532,11 +1607,27 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
   });
 
   let toastTimeout;
+  let editorHighlightTimer;
   let confirmation;
-  function inform(message) {
-    if (reads.frozen) return;
+  let sessionWrites = new AbortController();
+  function disposeTransientTimers() {
+    clearTimeout(toastTimeout);
+    toastTimeout = undefined;
+    clearTimeout(editorHighlightTimer);
+    editorHighlightTimer = undefined;
+    toast.hidden = true;
+  }
+  function inform(message, href) {
+    if (reads.frozen || !state.open) return;
     clearTimeout(toastTimeout);
     setText(toast, message);
+    if (href) {
+      const jump = element('a', 'toast-link', href);
+      jump.href = href;
+      jump.target = '_blank';
+      jump.rel = 'noopener noreferrer';
+      toast.append(document.createTextNode(' '), jump);
+    }
     toast.hidden = false;
     toastTimeout = setTimeout(() => { toast.hidden = true; }, 3200);
   }
@@ -1713,9 +1804,15 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
   function freezeWorkspace() {
     if (reads.frozen) return;
     reads.frozen = true;
+    sessionWrites.abort();
+    sessionWrites = new AbortController();
     clearTimeout(reads.wake);
+    disposeTransientTimers();
+    disposeEditorObserver();
     cancelDetail();
     invalidateLibrary();
+    openedLanguages.clear();
+    cardHighlightCache.clear();
     stopPublicSearch();
     const error = readError('identity', t(...listing.changed));
     for (const job of [...reads.queue, ...reads.active]) {
@@ -1742,12 +1839,20 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
 
   // A native navigation or sign-out can also update the host document in place.
   if (login) {
+    let observedHead = document.head;
     const identityObserver = new MutationObserver(() => {
-      if (document.querySelector('meta[name="user-login"]')?.content === login) return;
+      if (document.head && document.head !== observedHead) {
+        observedHead = document.head;
+        identityObserver.observe(observedHead, { subtree: true, childList: true, attributes: true, attributeFilter: ['name', 'content'] });
+      }
+      if (sameLogin(hostLogin(), login)) return;
       identityObserver.disconnect();
       freezeWorkspace();
     });
-    identityObserver.observe(document.head, { subtree: true, childList: true, attributes: true, attributeFilter: ['name', 'content'] });
+    identityObserver.observe(document.documentElement, { childList: true });
+    if (document.head) {
+      identityObserver.observe(document.head, { subtree: true, childList: true, attributes: true, attributeFilter: ['name', 'content'] });
+    }
   }
 
   function openWorkspace(destination = 'current', content = '') {
@@ -1796,7 +1901,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     const gist = path.replace(/\/edit$/i, '');
     const match = gist.match(gistPath);
     if (match) {
-      const edit = path !== gist && match[1].toLowerCase() === login.toLowerCase();
+      const edit = path !== gist && sameLogin(match[1], login);
       const selection = state.detail?.path === gist ? state.selection : 0;
       void openDetail(gist, null, { selection, hash: location.hash, edit });
       return;
@@ -1874,6 +1979,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     if (state.view === 'library') state.libraryScroll = dialog.scrollTop;
     disposeEditorObserver();
     disposeTabOverflowWatchers();
+    disposeTransientTimers();
     cancelLibraryRenderFrame();
     syncWordWrap = undefined;
     pauseLibrary();
@@ -1969,6 +2075,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
   async function scanLibrary(entry) {
     const { scope, sort, controller } = entry;
     const { signal } = controller;
+    const root = scope === 'starred' ? starredPath : profilePath;
     entry.baseStatus = 'reading';
     entry.error = '';
     try {
@@ -1978,11 +2085,16 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
         signal.throwIfAborted();
         if (!entry.seen.size) entry.items = [];
         for (const item of result.items) {
-          if (entry.paths.has(item.path)) continue;
-          entry.paths.add(item.path);
+          const key = listingKey(item.path);
+          if (entry.paths.has(key)) continue;
+          entry.paths.add(key);
           entry.items.push(item);
         }
-        if (result.next && (result.next === path || entry.seen.has(result.next))) {
+        const pageKey = value => {
+          const url = new URL(value || root, location.origin);
+          return listingKey(url.pathname) + url.search;
+        };
+        if (result.next && (pageKey(result.next) === pageKey(path) || [...entry.seen].some(seen => pageKey(seen) === pageKey(result.next)))) {
           throw uiError(t(...listing.repeatedPage));
         }
         entry.seen.add(path);
@@ -2055,7 +2167,8 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     const pages = [...publicSearch.results.entries()].sort(([first], [second]) => first - second);
     for (const [, result] of pages) {
       for (const item of result.items) {
-        if (!items.has(item.path)) items.set(item.path, item);
+        const key = listingKey(item.path);
+        if (!items.has(key)) items.set(key, item);
       }
     }
     return [...items.values()];
@@ -2075,8 +2188,15 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       const pending = requestPage(url, { signal, rank: priority.page, timeout: 20000 })
         .then(({ doc, url: responseUrl }) => {
           signal.throwIfAborted();
-          if (responseUrl.pathname !== '/search') throw uiError(t('GitHub 未返回搜索结果。', 'GitHub did not return search results.'));
-          const items = [...doc.querySelectorAll('.gist-snippet')].map(listingItem).filter(item => item?.isPublic);
+          if (normalizedPathname(responseUrl.pathname) !== '/search') throw uiError(t('GitHub 未返回搜索结果。', 'GitHub did not return search results.'));
+          const seen = new Set();
+          const items = [...doc.querySelectorAll('.gist-snippet')].map(listingItem).filter(item => {
+            if (!item?.isPublic) return false;
+            const key = listingKey(item.path);
+            if (seen.has(key)) return false;
+            seen.add(key);
+            return true;
+          });
           const count = [...doc.querySelectorAll('h2, h3')]
             .map(node => node.textContent.trim().match(/^([\d,]+) gist results?$/i)).find(Boolean);
           if (count) request.total = Number(count[1].replace(/,/g, ''));
@@ -2084,8 +2204,9 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
           request.pages = Number(marker?.dataset.totalPages) || request.pages;
           // The same Gist may occur on more than one changing result page.
           const result = { items: items.map(item => {
-            if (!request.byPath.has(item.path)) request.byPath.set(item.path, item);
-            return request.byPath.get(item.path);
+            const key = listingKey(item.path);
+            if (!request.byPath.has(key)) request.byPath.set(key, item);
+            return request.byPath.get(key);
           }) };
           request.results.set(page, result);
           return result;
@@ -2854,6 +2975,11 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     const exactTag = tags.has(state.tag);
 
     const words = libraryFilterQuery().toLowerCase().split(/\s+/).filter(Boolean);
+    if (state.languages.length || words.length) {
+      for (const item of items) {
+        if (item.enrichmentStatus === 'provisional') item.enrichmentStatus = 'notRequested';
+      }
+    }
     const retryable = [];
     let pending = 0;
     let failed = 0;
@@ -2868,7 +2994,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       if (enrichmentFailed(item)) {
         failed++;
         retryable.push(item);
-      } else if (item.enrichmentStatus !== 'complete') {
+      } else if (item.enrichmentStatus !== 'complete' && item.enrichmentStatus !== 'provisional') {
         pending++;
         if (item.enrichmentStatus === 'notRequested') retryable.push(item);
       }
@@ -3028,7 +3154,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     header.append(avatar(item.avatar, item.owner), titles);
 
     const menuActions = [link(t('在 GitHub 查看 ↗', 'View on GitHub ↗'), item.path), link(t('修订记录 ↗', 'Revisions ↗'), item.path + '/revisions')];
-    if (item.owner === login) menuActions.push(link(t('在 GitHub 编辑 ↗', 'Edit on GitHub ↗'), item.path + '/edit'));
+    if (sameLogin(item.owner, login)) menuActions.push(link(t('在 GitHub 编辑 ↗', 'Edit on GitHub ↗'), item.path + '/edit'));
     header.append(moreMenu(() => textOf(titleOf(item)) + translate(' 操作', ' actions'), menuActions));
 
     const preview = button('', () => openDetail(item.path), 'card-preview');
@@ -3485,8 +3611,6 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     }
   }
 
-  const cardHighlightCache = new Map();
-
   function cardTokenLines(content, grammar, limit) {
     if (!grammar || content.length > 1024) return tokenLines(content, grammar, limit);
     const key = grammar + '\0' + limit + '\0' + content;
@@ -3584,6 +3708,25 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     });
   }
 
+  function expectedRawResponse(result, file) {
+    const url = URL.parse(result.url);
+    if (!url || url.username || url.password) return false;
+    const trusted = url.origin === location.origin ||
+      /^https:\/\/gist(?:\.github|\.githubusercontent)\.com$/i.test(url.origin);
+    if (!trusted) return false;
+    const path = normalizedPathname(url.pathname);
+    if (path === '/login' || path.endsWith('/login') || /\/(?:login|session)(?:\/|$)/i.test(url.pathname)) return false;
+    const type = result.headers.get('Content-Type') || '';
+    if (/text\/html/i.test(type)) return false;
+    const gist = file.raw && URL.parse(file.raw, location.origin);
+    const id = gist?.pathname.match(/\/([a-f0-9]{5,64})(?:\/|$)/i)?.[1];
+    if (id && !url.pathname.toLowerCase().includes(id.toLowerCase()) && !/gist\.githubusercontent\.com$/i.test(url.hostname)) return false;
+    if (url.origin === location.origin || /gist\.github\.com$/i.test(url.hostname)) {
+      return /\/raw\//i.test(url.pathname);
+    }
+    return /\/raw\//i.test(url.pathname) || Boolean(id && url.pathname.toLowerCase().includes(id.toLowerCase()));
+  }
+
   async function readPublicFile(file, signal) {
     try {
       const content = await scheduleRead(async transport => {
@@ -3591,7 +3734,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
           mode: 'cors', credentials: 'omit', signal: transport, cache: 'no-store',
         });
         checkResponse(result);
-        if (!/^https:\/\/gist(?:\.github|\.githubusercontent)\.com\//i.test(result.url)) throw uiError(t(...listing.unexpected));
+        if (!expectedRawResponse(result, file)) throw uiError(t(...listing.unexpected));
         return result.text();
       }, { signal, timeout: 8000 });
       return { ...file, content };
@@ -3615,9 +3758,38 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     });
   }
 
+  function compactCommentText(value) {
+    return String(value || '')
+      .replace(/!\[[^\]]*\]\([^)]+\)/g, ' ')
+      .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+      .replace(/\s+/g, '')
+      .toLowerCase();
+  }
+
+  function commentHasContentEvidence(comment, submitted) {
+    const rendered = compactCommentText(comment.body?.textContent);
+    const wanted = compactCommentText(submitted);
+    if (wanted && (rendered === wanted || rendered.includes(wanted) || wanted.includes(rendered) && rendered.length >= Math.min(8, wanted.length))) {
+      return true;
+    }
+    const images = [...String(submitted || '').matchAll(/!\[([^\]]+)\]\([^)]+\)/g)].map(match => match[1].toLowerCase());
+    if (!images.length) return false;
+    const alts = [...(comment.body?.querySelectorAll('img') || [])].map(img => (img.getAttribute('alt') || '').toLowerCase());
+    return images.every(name => alts.includes(name) || rendered.includes(compactCommentText(name)));
+  }
+
+  function confirmedPostedComment(comments, { expected, anchors, viewerLogin, submitted }) {
+    return comments.find(comment => {
+      if (comment.anchor && anchors.has(comment.anchor)) return false;
+      if (expected) return comment.anchor === expected && (!comment.author || sameLogin(comment.author, viewerLogin));
+      if (!comment.author || !sameLogin(comment.author, viewerLogin)) return false;
+      return commentHasContentEvidence(comment, submitted);
+    });
+  }
+
   function readAction(doc, path, method = 'post', selector = '') {
     const options = [...doc.querySelectorAll('form')].filter(form =>
-      form.getAttribute('action') && sameSiteOrNull(form.getAttribute('action'))?.pathname === path &&
+      form.getAttribute('action') && normalizedPathname(sameSiteOrNull(form.getAttribute('action'))?.pathname || '') === normalizedPathname(path) &&
       (form.querySelector('[name="_method"]')?.value.toLowerCase() || form.method.toLowerCase()) === method &&
       form.querySelector('[name="authenticity_token"]') && (!selector || form.querySelector(selector))
     );
@@ -3634,8 +3806,8 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     return {
       isStarred,
       star: readAction(doc, path + (isStarred ? '/unstar' : '/star')),
-      fork: owner === login ? null : readAction(doc, path + '/fork'),
-      delete: owner === login ? readAction(doc, path, 'delete') : null,
+      fork: sameLogin(owner, login) ? null : readAction(doc, path + '/fork'),
+      delete: sameLogin(owner, login) ? readAction(doc, path, 'delete') : null,
       comment: readAction(doc, path + '/comments', 'post', 'textarea[name="comment[body]"]'),
       zip: doc.querySelector('a[href*="/archive/"][href$=".zip"]')?.getAttribute('href'),
       desktop: doc.querySelector('a[href^="x-github-client:"]')?.getAttribute('href'),
@@ -3654,7 +3826,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     const { signal } = controller;
     const item = hint || libraryItems().find(row => row.path === path);
     const owner = match[1];
-    const editable = owner.toLowerCase() === login.toLowerCase();
+    const editable = sameLogin(owner, login);
     const sameDetail = Boolean(state.detail?.path && commentDraftKey(state.detail.path) === commentDraftKey(path));
     clearDraft();
     state.selection = selection;
@@ -3690,7 +3862,8 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       if (requestId !== state.detailRequest) return;
       if (!files.length) throw uiError(t('GitHub 未返回可查看的文件。', 'GitHub did not return any files to display.'));
       if (!files.some(file => file.incomplete && !file.visibleCode && Object.hasOwn(ambiguousFormats, fileExtension(file.name)))) {
-        backfillLanguages(path, files);
+        const headerDate = (page.doc.querySelector('.gisthead') || page.doc).querySelector('relative-time')?.getAttribute('datetime');
+        backfillLanguages(path, files, headerDate || item?.date || '');
       }
       const detailsDescription = page.doc.querySelector('.gist-content [itemprop="about"], .gist-content .gist-description, .gist-description');
       const description = native?.description ?? detailsDescription?.textContent?.trim() ??
@@ -3698,7 +3871,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       const summary = readDescription(description);
       const header = page.doc.querySelector('.gisthead') || page.doc.querySelector('main') || page.doc;
       const viewerLogin = commentDraftKey(page.url.pathname) === commentDraftKey(path)
-        ? page.doc.querySelector('meta[name="user-login"]')?.content.trim().toLowerCase() : '';
+        ? normalizeLogin(page.doc.querySelector('meta[name="user-login"]')?.content) : '';
       state.detail = {
         ...summary, path, owner, editable, viewerLogin,
         original: native && fingerprint(native), files,
@@ -3733,19 +3906,32 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     return state.detail;
   }
 
-  async function readSubscription(item, signal) {
+  async function readSubscription(item, signal, { verify = false } = {}) {
     const fragment = item.actions.subscriptions;
-    if (!fragment || fragment !== item.path + '/subscription') return;
+    if (!fragment || fragment !== item.path + '/subscription') return { confirmed: false };
+    const generation = reads.generation;
+    const detailRequest = state.detailRequest;
     try {
-      const { doc } = await requestPage(fragment, { signal, headers: { Accept: 'text/html' } });
+      const { doc } = await requestPage(fragment, { signal, fragment: true, headers: { Accept: 'text/html' } });
+      if (generation !== reads.generation || (state.detail && state.detailRequest !== detailRequest && verify)) {
+        return { confirmed: false };
+      }
       const unsubscribe = readAction(doc, item.path + '/unsubscribe');
       const subscribe = readAction(doc, item.path + '/subscribe');
+      if (!unsubscribe && !subscribe) {
+        item.subscription = null;
+        if (state.open && state.detail === item && state.view === 'detail') updateSubscription(item);
+        return { confirmed: false };
+      }
       item.subscription = unsubscribe || subscribe;
       item.isSubscribed = Boolean(unsubscribe || subscribe?.querySelector('[name="id"][value="unsubscribe"]'));
       if (state.open && state.detail === item && state.view === 'detail') updateSubscription(item);
+      return { confirmed: true };
     } catch (error) {
-      if (!signal) throw error;
+      if (error.kind === 'identity') throw error;
+      if (!signal && !verify) throw error;
       // Native Gist remains the fallback if a subscription fragment is unavailable.
+      return { confirmed: false };
     }
   }
 
@@ -3759,11 +3945,13 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
 
   async function postFormRequest({ url, body }) {
     if (reads.frozen) throw readError('identity', t(...listing.changed));
+    assertHostViewer();
     const response = await fetch(url, {
       method: 'POST', body, mode: 'same-origin', credentials: 'same-origin', cache: 'no-store',
-      headers: { Accept: 'text/html' }, signal: AbortSignal.timeout(20000),
+      headers: { Accept: 'text/html' }, signal: AbortSignal.any([sessionWrites.signal, AbortSignal.timeout(20000)]),
     });
     if (reads.frozen) throw readError('identity', t(...listing.changed));
+    assertHostViewer();
     checkResponse(response);
     sameSite(response.url);
     // A post-write verification must never join an older, pre-mutation GET.
@@ -3800,24 +3988,39 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       verify: next => next.actions.star && next.actions.isStarred !== wasStarred,
     });
     if (saved) invalidateLibrary('starred');
-    if (saved && state.scope === 'starred') void loadLibrary();
+    if (saved && state.open && state.scope === 'starred' && state.view === 'library') void loadLibrary();
   }
 
   async function deleteGist(item) {
+    assertHostViewer();
     await postNativeForm(item.actions.delete);
     const check = await scheduleRead(async signal => {
       const response = await fetch(sameSite(item.path), {
         cache: 'no-store', mode: 'same-origin', credentials: 'same-origin', signal,
       });
+      const html = await response.text();
+      const doc = new DOMParser().parseFromString(html, 'text/html');
+      const viewer = documentLogin(doc);
+      if (viewer && viewerMismatch(viewer)) {
+        freezeWorkspace();
+        throw readError('identity', t(...listing.changed));
+      }
       if (response.status !== 404) checkResponse(response);
       if (normalizedPathname(sameSite(response.url).pathname) !== normalizedPathname(item.path)) throw uiError(t(...listing.unexpected));
-      return response;
+      return { status: response.status, viewer };
     }, { timeout: 20000 });
     if (check.status !== 404) throw uiError(t('GitHub 未确认删除，请打开 GitHub 原页面检查。', 'GitHub did not confirm deletion. Check the original Gist.'));
+    if (!sameLogin(check.viewer, login)) {
+      const { doc } = await requestPage(profilePath);
+      if (!sameLogin(documentLogin(doc), login)) {
+        freezeWorkspace();
+        throw readError('identity', t(...listing.changed));
+      }
+    }
     unfoldedCards.delete(normalizedPathname(item.path));
     invalidateLibrary();
-    if (usingPublicSearch()) void startPublicSearch(publicSearch?.page);
-    toLibrary();
+    if (state.open && usingPublicSearch()) void startPublicSearch(publicSearch?.page);
+    if (state.open) toLibrary();
   }
 
   async function publishGist(item) {
@@ -3834,22 +4037,40 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       throw uiError(t('GitHub 未确认公开，请打开 GitHub 原页面检查。', 'GitHub did not confirm the visibility change. Check the original Gist.'));
     }
     invalidateLibrary();
-    void loadLibrary();
+    if (state.open) void loadLibrary();
   }
 
   async function forkGist(item) {
     if (state.actionPending) return;
     state.actionPending = true;
+    const started = {
+      path: item.path, request: state.detailRequest, view: state.view,
+      open: state.open, draft: Boolean(state.draft),
+    };
     try {
       const response = await postNativeForm(item.actions.fork);
       const path = sameSite(response.url).pathname.replace(/\/$/, '');
-      if (path === item.path || path.match(gistPath)?.[1]?.toLowerCase() !== login.toLowerCase()) {
+      if (path === item.path || !sameLogin(path.match(gistPath)?.[1], login)) {
         throw uiError(t('GitHub 没有返回新 Fork，请在 GitHub 原页面确认。', 'GitHub did not return a new fork. Check the original Gist.'));
       }
-      await openDetail(path);
       invalidateLibrary('mine');
-      inform(t('已 Fork 到我的 Gist', 'Forked to My Gists'));
-      if (librarySource(state.scope) === 'mine') void loadLibrary();
+      const canOpen = state.open && !reads.frozen && started.open && state.view === started.view &&
+        state.detail?.path === started.path && state.detailRequest === started.request &&
+        !state.draft && !started.draft && !isDirty();
+      if (!canOpen) {
+        if (state.open) {
+          inform(t('已 Fork 到我的 Gist。当前草稿或页面已切换，未自动打开。', 'Forked to My Gists. The current draft or view was left unchanged.'), path);
+        }
+        if (state.open && state.view === 'library' && librarySource(state.scope) === 'mine') void loadLibrary();
+        return;
+      }
+      const opened = await openDetail(path);
+      if (opened?.error) {
+        inform(t('已 Fork，但未能打开新的 Gist。', 'Forked, but the new Gist could not be opened.'), path);
+      } else {
+        inform(t('已 Fork 到我的 Gist', 'Forked to My Gists'));
+      }
+      if (state.open && state.view === 'library' && librarySource(state.scope) === 'mine') void loadLibrary();
     } catch (error) {
       inform(errorMessage(error));
     } finally {
@@ -3867,7 +4088,10 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       control.disabled = true;
       try {
         await postNativeForm(item.subscription);
-        await readSubscription(item);
+        const result = await readSubscription(item, undefined, { verify: true });
+        if (!result?.confirmed) {
+          throw uiError(t('GitHub 未返回可确认的订阅状态，请到原页面核实。', 'GitHub did not return a confirmable subscription state. Check the original Gist.'));
+        }
         if (item.isSubscribed === subscribed) throw uiError(t('GitHub 未返回新的订阅状态。', 'GitHub did not return the new subscription status.'));
         inform(subscribed ? t('已取消订阅', 'Unsubscribed') : t('已订阅', 'Subscribed'));
       } catch (error) {
@@ -4217,7 +4441,19 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     throw uiError(t('GitHub 未返回有效的附件上传地址。', 'GitHub did not return a valid upload URL.'));
   }
 
+  function uploadCache(url) {
+    return url.origin === location.origin || /(^|\.)github\.com$/i.test(url.hostname) ? { cache: 'no-store' } : {};
+  }
+
+  function assertUploadSession() {
+    if (reads.frozen || sessionWrites.signal.aborted) {
+      throw readError('identity', t(...listing.changed));
+    }
+    assertHostViewer();
+  }
+
   async function uploadCommentAttachment(settings, file) {
+    assertUploadSession();
     const headers = { Accept: 'application/json', 'X-Requested-With': 'XMLHttpRequest' };
     const nonce = document.querySelector('meta[name="fetch-nonce"]')?.content;
     const version = document.querySelector('meta[name="release"]')?.content;
@@ -4228,17 +4464,25 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     body.set('size', String(file.size));
     body.set('content_type', file.type);
     for (const [key, value] of Object.entries(settings.fields)) if (value) body.set(key, value);
-    const response = await fetch(settings.policy, { method: 'POST', headers, body, redirect: 'error', signal: AbortSignal.timeout(20000) });
+    const response = await fetch(settings.policy, {
+      method: 'POST', headers, body, redirect: 'error', cache: 'no-store',
+      signal: AbortSignal.any([sessionWrites.signal, AbortSignal.timeout(20000)]),
+    });
+    assertUploadSession();
     if (!response.ok) throw uiError(t(`GitHub 拒绝了附件上传（HTTP ${response.status}）。`, `GitHub rejected the upload (HTTP ${response.status}).`));
     const policy = await response.json();
+    assertUploadSession();
 
     const upload = new FormData();
     if (policy.same_origin && policy.upload_authenticity_token) upload.set('authenticity_token', policy.upload_authenticity_token);
     for (const [key, value] of Object.entries(policy.form || {})) if (value) upload.set(key, value);
     upload.set('file', file);
-    const uploaded = await fetch(githubUploadUrl(policy.upload_url), {
-      method: 'POST', headers: policy.header, body: upload, redirect: 'error', signal: AbortSignal.timeout(120000),
+    const uploadUrl = githubUploadUrl(policy.upload_url);
+    const uploaded = await fetch(uploadUrl, {
+      method: 'POST', headers: policy.header, body: upload, redirect: 'error', ...uploadCache(uploadUrl),
+      signal: AbortSignal.any([sessionWrites.signal, AbortSignal.timeout(120000)]),
     });
+    assertUploadSession();
     if (uploaded.status !== 204 && uploaded.status !== 201) throw uiError(t(`附件上传失败（HTTP ${uploaded.status}）。`, `Upload failed (HTTP ${uploaded.status}).`));
     const asset = uploaded.status === 201 ? await uploaded.json() : null;
     const href = githubAttachmentUrl(asset?.href || policy.asset?.href);
@@ -4251,9 +4495,12 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
         const digest = uploaded.headers.get(name);
         if (digest) headers[name] = digest;
       }
-      const result = await fetch(githubUploadUrl(policy.asset_upload_url), {
-        method: 'PUT', headers, body: complete, redirect: 'error', signal: AbortSignal.timeout(20000),
+      const completeUrl = githubUploadUrl(policy.asset_upload_url);
+      const result = await fetch(completeUrl, {
+        method: 'PUT', headers, body: complete, redirect: 'error', ...uploadCache(completeUrl),
+        signal: AbortSignal.any([sessionWrites.signal, AbortSignal.timeout(20000)]),
       });
+      assertUploadSession();
       if (!result.ok) throw uiError(t(`GitHub 未确认附件上传（HTTP ${result.status}）。`, `GitHub did not confirm the upload (HTTP ${result.status}).`));
     }
     const label = file.name.replace(/[\[\]\\]/g, '\\$&');
@@ -4279,9 +4526,14 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     const links = [];
     const errors = [];
     for (const file of files) {
+      if (reads.frozen || sessionWrites.signal.aborted) break;
       try { links.push(await uploadCommentAttachment(settings, file)); }
-      catch (error) { errors.push(errorMessage(error)); }
+      catch (error) {
+        if (reads.frozen || error.kind === 'identity') break;
+        errors.push(errorMessage(error));
+      }
     }
+    if (reads.frozen) return;
     const changed = draft.body !== original;
     let caret;
     if (links.length) {
@@ -4318,13 +4570,13 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       const { doc } = await requestPage(path);
       const comments = currentComments(doc);
       const expected = new URL(response.url).hash.match(/^#(gistcomment-\d+)$/)?.[1];
-      const verified = comments.some((comment, index) => {
-        if (comment.author && comment.author.toLowerCase() !== viewerLogin) return false;
-        if (comment.anchor && anchors.has(comment.anchor)) return false;
-        if (expected) return comment.anchor === expected;
-        return comments.length > count && (comment.anchor || index >= count);
+      const verified = confirmedPostedComment(comments, {
+        expected, anchors, viewerLogin, submitted: draft.body,
       });
-      if (!verified) throw uiError(t(...listing.unverified));
+      if (!verified) {
+        throw uiError(t('评论是否已发表尚未确认，草稿已保留。请先到 GitHub 原页面核实。',
+          'Could not confirm the comment. The draft was kept. Check the original Gist first.'));
+      }
       if (state.commentDraft !== draft || draft.revision !== revision || !matchesCommentDraft(draft, path, viewerLogin)) return;
       draft.body = '';
       draft.status = null;
@@ -5306,7 +5558,6 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     footer.append(element('span', '', t('⌘ / Ctrl + Enter 保存', '⌘ / Ctrl + Enter to save')), lines);
     let composing = false;
     let gutterCount = 0;
-    let highlightTimer;
     let previewOpen = false;
     const previewPane = element('div', 'edit-preview');
     previewPane.hidden = true;
@@ -5372,10 +5623,10 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       const { grammar } = picker.syncSelection();
       const canHighlight = !composing && count <= 2500 && content.length > 0 &&
         content.length <= editorTextLimit && hasGrammar(grammar);
-      clearTimeout(highlightTimer);
+      clearTimeout(editorHighlightTimer);
       if (canHighlight && deferHighlight) {
         paintOverlay(content, null, wrappedNumbers);
-        highlightTimer = setTimeout(() => paintOverlay(content, grammar, wrappedNumbers), 70);
+        editorHighlightTimer = setTimeout(() => paintOverlay(content, grammar, wrappedNumbers), 70);
       } else {
         paintOverlay(content, canHighlight ? grammar : null, wrappedNumbers);
       }

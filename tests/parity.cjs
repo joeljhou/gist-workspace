@@ -8,6 +8,7 @@ const path = require('node:path');
 const { chromium } = require(process.env.GIST_PLAYWRIGHT || 'playwright');
 const checkCommentRaces = require('./comment-races.cjs');
 const checkListing = require('./listing.cjs');
+const checkReviewFixes = require('./review-fixes.cjs');
 const samples = require('./language-samples.json');
 
 const origin = 'https://gist.github.com';
@@ -186,6 +187,7 @@ async function run(mode) {
       else if (route === exhibit + '/edit') response.end(form(exhibit, exhibitDescription, files));
       else if (route === created && saved.size) {
         const posted = comments.map((body, index) => `<div id="gistcomment-${index + 1}" class="js-comment-container">
+          <a class="author">fixture</a>
           <div class="comment-body">${body.split('\n').map(line => {
             const image = /^!\[([^\]]+)\]\(([^)]+)\)$/.exec(line);
             return image?.[2] === imageUrl ? `<a href="${signedImage}"><img src="${signedImage}" alt="${escape(image[1])}" width="1600" height="900"></a>` : escape(line);
@@ -572,6 +574,7 @@ async function run(mode) {
     await checkBidirectionalRouting(page);
     await checkCommentRaces(browser);
     await checkListing(browser);
+    await checkReviewFixes(browser);
 
     const external = await browser.newPage();
     await external.goto('https://other.test/');
