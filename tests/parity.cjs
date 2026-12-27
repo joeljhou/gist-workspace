@@ -705,6 +705,24 @@ async function checkCard(page) {
   assert.equal(await toggle.textContent(), '收起');
   assert.deepEqual(await languages.allTextContents(), samples.map(([name]) => name));
   assert.equal(await tags.count(), 6);
+  // Refreshing the library replaces item objects; expanded card state must persist by path.
+  await page.evaluate(targetPath => {
+    const root = document.querySelector('#gist-workspace-extension').shadowRoot;
+    window.__cardBeforeRefresh = root.querySelector(`.card[data-path="${targetPath}"]`);
+  }, exhibit);
+  await page.locator('#library-refresh').click();
+  await page.waitForFunction(targetPath => {
+    const root = document.querySelector('#gist-workspace-extension').shadowRoot;
+    const refresh = root.getElementById('library-refresh');
+    const next = root.querySelector(`.card[data-path="${targetPath}"]`);
+    return refresh?.getAttribute('aria-busy') === 'false' && next && next !== window.__cardBeforeRefresh &&
+      next.querySelectorAll('.language').length >= 52;
+  }, exhibit);
+  await page.evaluate(() => { delete window.__cardBeforeRefresh; });
+  assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
+  assert.equal(await toggle.textContent(), '收起');
+  assert.deepEqual(await languages.allTextContents(), samples.map(([name]) => name));
+  assert.equal(await tags.count(), 6);
   await choosePreference(page, 'en');
   assert.equal(await toggle.textContent(), 'Show less');
   assert.equal(await page.locator('#library-count').textContent(), '1 gist');
@@ -737,6 +755,43 @@ async function checkCard(page) {
   await page.emulateMedia({ colorScheme: 'light' });
   await page.locator('dialog[data-theme="light"]').waitFor();
   await preview(page, 'library-light-zh');
+  // Searching inside the language facet must only update language options without rebuilding result cards.
+  const languageSearch = page.locator('#language-facet-search');
+  await page.evaluate(targetPath => {
+    const root = document.querySelector('#gist-workspace-extension').shadowRoot;
+    window.__stableLibraryGrid = root.querySelector('#library-results .grid');
+    window.__stableLibraryCard = root.querySelector(`.card[data-path="${targetPath}"]`);
+  }, exhibit);
+  await languageSearch.focus();
+  await languageSearch.fill('MATLAB');
+  await page.locator('#language-list input[data-language="MATLAB"]').waitFor();
+  assert.equal(await page.locator('#language-list input[data-language="Python"]').count(), 0);
+  assert.deepEqual(await page.evaluate(targetPath => {
+    const root = document.querySelector('#gist-workspace-extension').shadowRoot;
+    return {
+      sameGrid: root.querySelector('#library-results .grid') === window.__stableLibraryGrid,
+      sameCard: root.querySelector(`.card[data-path="${targetPath}"]`) === window.__stableLibraryCard,
+      searchFocused: root.activeElement === root.getElementById('language-facet-search'),
+    };
+  }, exhibit), { sameGrid: true, sameCard: true, searchFocused: true });
+  await languageSearch.fill('纯文本');
+  await page.locator('#language-list input[data-language="Plain Text"]').waitFor();
+  await languageSearch.fill('提示词');
+  const promptCheckbox = page.locator('#language-list input[data-language="Prompt"]');
+  await promptCheckbox.waitFor();
+  assert.equal(await page.evaluate(targetPath => {
+    const root = document.querySelector('#gist-workspace-extension').shadowRoot;
+    return root.querySelector(`.card[data-path="${targetPath}"]`) === window.__stableLibraryCard;
+  }, exhibit), true);
+  await promptCheckbox.check();
+  assert.equal(await promptCheckbox.isChecked(), true);
+  assert.equal(await page.locator('#library-reset-filters').isVisible(), true);
+  await promptCheckbox.uncheck();
+  await languageSearch.fill('');
+  await page.evaluate(() => {
+    delete window.__stableLibraryGrid;
+    delete window.__stableLibraryCard;
+  });
 }
 
 async function checkDetailTheme(page) {

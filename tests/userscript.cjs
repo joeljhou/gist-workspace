@@ -71,6 +71,24 @@ const detailEditHtml = baseHtml(`<form method="post" action="/tester/a1b2c3">
   <input name="gist[contents][][oid]" value="0">
   <input class="js-gist-filename" value="demo.js">
   <textarea class="js-blob-contents">console.log(1);</textarea></div></div></form>`);
+const multiFiles = [
+  ['alpha.js', 'const alpha = 1;'],
+  ['beta.py', 'beta = 2'],
+  ['gamma.ts', 'export const gamma: number = 3;'],
+  ['delta.md', '# Delta\n\nMarkdown file'],
+  ['epsilon.sh', 'echo epsilon'],
+];
+const multiDetailHtml = baseHtml(`<main class="gist-content"><div class="gisthead"></div>
+  <div class="gist-description">Multi-file fixture</div><a href="/tester/ab12cd/edit">Edit</a>
+  ${multiFiles.map(([name, content], index) => `<div class="file"><div class="file-info"><a href="#file-${index}">${name}</a></div>
+  <a href="/tester/ab12cd/raw/${name}">Raw</a><div class="blob-code-inner">${content}</div></div>`).join('')}</main>`);
+const multiDetailEditHtml = baseHtml(`<form method="post" action="/tester/ab12cd">
+  <input name="authenticity_token" value="fixture">
+  <input name="gist[description]" value="Multi-file fixture" maxlength="200">
+  <div class="js-gist-files">${multiFiles.map(([name, content], index) => `<div class="js-gist-file">
+  <input name="gist[contents][][oid]" value="${index}">
+  <input class="js-gist-filename" value="${name}">
+  <textarea class="js-blob-contents">${content}</textarea></div>`).join('')}</div></form>`);
 
 async function mountUserscript(page, initialEntries = []) {
   await page.evaluate(mockUserscriptManager, initialEntries);
@@ -96,6 +114,8 @@ async function run() {
       else if (url.pathname === '/search') body = baseHtml(searchRow);
       else if (url.pathname === '/tester/a1b2c3') body = detailHtml;
       else if (url.pathname === '/tester/a1b2c3/edit') body = detailEditHtml;
+      else if (url.pathname === '/tester/ab12cd') body = multiDetailHtml;
+      else if (url.pathname === '/tester/ab12cd/edit') body = multiDetailEditHtml;
       route.fulfill({ contentType: 'text/html', body });
     });
     await page.goto('https://gist.github.com/#gist-workspace=create');
@@ -232,6 +252,121 @@ async function run() {
     await closeOrb().click();
     await openOrb().waitFor();
     assert.equal(page.url(), 'https://gist.github.com/tester/a1b2c3/edit');
+
+    // Tab overflow ResizeObserver and scroll listener must not accumulate and must be cleaned up on leave/close.
+    await page.goto('https://gist.github.com/tester/ab12cd');
+    await page.evaluate(() => {
+      const NativeRO = window.ResizeObserver;
+      const nativeAdd = EventTarget.prototype.addEventListener;
+      const nativeRemove = EventTarget.prototype.removeEventListener;
+      const stats = {
+        tabObserversCreated: 0,
+        tabObserversActive: 0,
+        tabScrollAdded: 0,
+        tabScrollActive: 0,
+      };
+      window.__tabOverflowStats = stats;
+      const observerTargets = new WeakMap();
+      window.ResizeObserver = class TrackedResizeObserver extends NativeRO {
+        constructor(callback) {
+          super(callback);
+          observerTargets.set(this, new Set());
+        }
+        observe(target, options) {
+          const tracked = observerTargets.get(this);
+          if (target?.classList?.contains('tabs') && !tracked.has(target)) {
+            tracked.add(target);
+            stats.tabObserversCreated++;
+            stats.tabObserversActive++;
+          }
+          return super.observe(target, options);
+        }
+        unobserve(target) {
+          const tracked = observerTargets.get(this);
+          if (tracked?.delete(target)) stats.tabObserversActive--;
+          return super.unobserve(target);
+        }
+        disconnect() {
+          const tracked = observerTargets.get(this);
+          if (tracked && tracked.size) {
+            stats.tabObserversActive -= tracked.size;
+            tracked.clear();
+          }
+          return super.disconnect();
+        }
+      };
+      const scrollListeners = new WeakMap();
+      EventTarget.prototype.addEventListener = function(type, listener, options) {
+        if (type === 'scroll' && this?.classList?.contains('tabs') && typeof listener === 'function') {
+          let set = scrollListeners.get(this);
+          if (!set) { set = new Set(); scrollListeners.set(this, set); }
+          if (!set.has(listener)) {
+            set.add(listener);
+            stats.tabScrollAdded++;
+            stats.tabScrollActive++;
+          }
+        }
+        return nativeAdd.call(this, type, listener, options);
+      };
+      EventTarget.prototype.removeEventListener = function(type, listener, options) {
+        if (type === 'scroll' && this?.classList?.contains('tabs') && typeof listener === 'function') {
+          const set = scrollListeners.get(this);
+          if (set?.delete(listener)) stats.tabScrollActive--;
+        }
+        return nativeRemove.call(this, type, listener, options);
+      };
+    });
+    await mountUserscript(page, zhStore);
+    const readTabStats = () => page.evaluate(() => ({ ...window.__tabOverflowStats }));
+    await openOrb().click();
+    await page.getByRole('button', { name: 'alpha.js', exact: true }).waitFor();
+    assert.deepEqual(await readTabStats(), {
+      tabObserversCreated: 1, tabObserversActive: 1, tabScrollAdded: 1, tabScrollActive: 1,
+    });
+    for (const filename of ['beta.py', 'gamma.ts', 'delta.md', 'epsilon.sh', 'alpha.js', 'delta.md']) {
+      await page.getByRole('button', { name: filename, exact: true }).click();
+    }
+    await page.getByRole('button', { name: '预览', exact: true }).click();
+    await page.getByRole('button', { name: '源码', exact: true }).click();
+    assert.deepEqual(await readTabStats(), {
+      tabObserversCreated: 1, tabObserversActive: 1, tabScrollAdded: 1, tabScrollActive: 1,
+    });
+    await page.getByRole('button', { name: '编辑', exact: true }).click();
+    await page.getByRole('button', { name: '保存修改', exact: true }).waitFor();
+    for (const filename of ['beta.py', 'gamma.ts', 'alpha.js']) {
+      await page.getByRole('button', { name: filename, exact: true }).click();
+    }
+    assert.deepEqual(await readTabStats(), {
+      tabObserversCreated: 2, tabObserversActive: 1, tabScrollAdded: 2, tabScrollActive: 1,
+    });
+    await page.getByRole('button', { name: '取消', exact: true }).click();
+    await page.getByRole('button', { name: '返回列表', exact: true }).waitFor();
+    assert.deepEqual(await readTabStats(), {
+      tabObserversCreated: 3, tabObserversActive: 1, tabScrollAdded: 3, tabScrollActive: 1,
+    });
+    await page.getByRole('button', { name: '返回列表', exact: true }).click();
+    await page.getByRole('heading', { name: '我的 Gist', exact: true }).waitFor();
+    assert.deepEqual(await readTabStats(), {
+      tabObserversCreated: 3, tabObserversActive: 0, tabScrollAdded: 3, tabScrollActive: 0,
+    });
+    await page.getByRole('button', { name: '当前 Gist', exact: true }).click();
+    await page.getByRole('button', { name: 'alpha.js', exact: true }).waitFor();
+    await page.getByRole('button', { name: 'gamma.ts', exact: true }).click();
+    assert.deepEqual(await readTabStats(), {
+      tabObserversCreated: 4, tabObserversActive: 1, tabScrollAdded: 4, tabScrollActive: 1,
+    });
+    await closeOrb().click();
+    await openOrb().waitFor();
+    assert.deepEqual(await readTabStats(), {
+      tabObserversCreated: 4, tabObserversActive: 0, tabScrollAdded: 4, tabScrollActive: 0,
+    });
+    assert.equal(await page.evaluate(() => document.querySelector('#gist-workspace-extension').shadowRoot.querySelector('main').childElementCount), 0);
+    await openOrb().click();
+    await page.getByRole('button', { name: 'gamma.ts', exact: true }).waitFor();
+    assert.equal(await page.getByRole('button', { name: 'gamma.ts', exact: true }).getAttribute('aria-pressed'), 'true');
+    assert.deepEqual(await readTabStats(), {
+      tabObserversCreated: 5, tabObserversActive: 1, tabScrollAdded: 5, tabScrollActive: 1,
+    });
 
     // External site opens /discover for library and / for create.
     await page.goto('https://other.test/');

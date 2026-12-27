@@ -341,6 +341,9 @@
   document.documentElement.append(host);
   const libraryCache = new Map();
   const libraryTagSuggestions = new WeakMap();
+  const languageFacetData = new WeakMap();
+  const tabOverflowWatchers = new WeakMap();
+  const activeTabOverflowDisposers = new Set();
   const wordWrapSetting = 'wordWrap';
   let editorResizeObserver;
   let syncWordWrap;
@@ -351,11 +354,44 @@
   let mobileFiltersExpanded = false;
   const state = {
     open: false, view: 'library', items: [], next: null, loading: false, loaded: false,
-    error: '', tag: '', query: '', publicQuery: '', detail: null, draft: null,
+    error: '', tag: '', query: '', publicQuery: '', detail: null, draft: null, draftStart: '',
+    draftFromNative: false, commentDraft: null,
     selection: 0, saving: false, detailRequest: 0, wordWrap: true, libraryScroll: 0,
     scope: 'mine', page: 1, visibility: 'all', languages: [],
     personalSort: 'created-desc', publicSort: 'best', starredSort: 'created-desc',
   };
+
+  function cancelLibraryRenderFrame() {
+    if (libraryRenderFrame !== undefined) {
+      cancelAnimationFrame(libraryRenderFrame);
+      libraryRenderFrame = undefined;
+    }
+  }
+
+  function disposeEditorObserver() {
+    editorResizeObserver?.disconnect();
+    editorResizeObserver = undefined;
+  }
+
+  function disposeTabOverflowWatchers() {
+    for (const dispose of [...activeTabOverflowDisposers]) dispose();
+    activeTabOverflowDisposers.clear();
+  }
+
+  function clearDraft() {
+    state.draft = null;
+    state.draftStart = '';
+    state.draftFromNative = false;
+  }
+
+  function detachCommentDraft() {
+    if (state.commentDraft) state.commentDraft.update = undefined;
+  }
+
+  function clearCommentDraft(preserveUploading = false) {
+    detachCommentDraft();
+    if (!preserveUploading || !state.commentDraft?.uploading) state.commentDraft = null;
+  }
 
   const styles = `
 :host{
@@ -1505,20 +1541,25 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     const nativePath = login ? nativeWorkspacePath() : location.pathname;
     const samePage = !login || isSameNativePage(nativePath);
     if (state.view === 'library') state.libraryScroll = dialog.scrollTop;
-    editorResizeObserver?.disconnect();
+    disposeEditorObserver();
+    disposeTabOverflowWatchers();
+    cancelLibraryRenderFrame();
     syncWordWrap = undefined;
     stopPublicSearch();
     state.detailRequest++;
     state.open = false;
     if (state.draft) {
-      state.draft = null;
+      clearDraft();
       state.view = state.detail ? 'detail' : 'library';
       state.selection = state.detail ? state.previousSelection : 0;
     }
+    clearCommentDraft(true);
+    state.detail = samePage && state.detail?.path ? { path: state.detail.path } : null;
     rememberWorkspaceEntry(null);
     restoreTabIdentity?.();
     restoreTabIdentity = undefined;
     preferencesMenu.open = false;
+    main.replaceChildren();
     dialog.close();
     workspaceViewport?.remove();
     workspaceViewport = undefined;
@@ -1891,7 +1932,10 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
 
   function render() {
     renderTop();
-    editorResizeObserver?.disconnect();
+    disposeEditorObserver();
+    disposeTabOverflowWatchers();
+    cancelLibraryRenderFrame();
+    detachCommentDraft();
     syncWordWrap = undefined;
     main.replaceChildren();
     if (!login) {
@@ -2283,11 +2327,11 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     search.type = 'search';
     attr(search, 'placeholder', t('搜索语言', 'Search languages'));
     attr(search, 'aria-label', t('搜索语言', 'Search languages'));
-    search.addEventListener('input', renderLibraryResults);
     const options = element('div', 'facet-options dropdown-list');
     options.id = 'language-list';
     options.setAttribute('role', 'group');
     attr(options, 'aria-label', t('编程语言选项', 'Language options'));
+    search.addEventListener('input', () => renderLanguageFacetOptions(options, search));
     body.append(search, options);
     panel.append(heading);
     if (byLanguage) {
@@ -2317,22 +2361,14 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       (name === 'Plain Text' && '纯文本'.includes(query)) || (name === 'Prompt' && '提示词'.includes(query));
   }
 
-  function renderLanguageFacet(items, searching) {
-    const options = shadow.getElementById('language-list');
-    const search = shadow.getElementById('language-facet-search');
-    const heading = shadow.getElementById('language-facet-label');
+  function renderLanguageFacetOptions(options, search) {
+    const data = languageFacetData.get(options);
+    if (!data) return;
+    const { counts, total, formats } = data;
     const focusedLanguage = shadow.activeElement?.dataset.language;
     const scroll = options.scrollTop;
     const query = search.value.trim().toLowerCase().replace(/^\./, '');
-    const counts = new Map();
-    for (const item of items) {
-      for (const language of item.languages) counts.set(language, (counts.get(language) || 0) + 1);
-    }
     const selectedCount = state.languages.length;
-    const label = selectedCount ? t('编程语言 · ' + selectedCount, 'Languages · ' + selectedCount) : t('编程语言', 'Languages');
-    const trigger = shadow.getElementById('language-facet-toggle') || heading;
-    setText(trigger.firstElementChild, label);
-    heading.parentElement.classList.toggle('is-filtered', selectedCount > 0);
     const clear = button(t('全部语言', 'All languages'), () => {
       state.languages = [];
       state.page = 1;
@@ -2341,10 +2377,8 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     }, 'facet-option dropdown-option');
     clear.dataset.language = '';
     clear.setAttribute('aria-pressed', String(selectedCount === 0));
-    clear.append(element('span', 'facet-count', String(items.length)));
+    clear.append(element('span', 'facet-count', String(total)));
     options.replaceChildren(clear);
-    const formats = searching ? fileFormats.filter(({ name }) => counts.has(name))
-      .sort((first, second) => counts.get(second.name) - counts.get(first.name)) : fileFormats;
     for (const { name, extensions } of formats) {
       if (!matchesLanguage(name, query) && !extensions.some(extension => extension.startsWith(query))) continue;
       const label = element('label', 'facet-option dropdown-option');
@@ -2370,7 +2404,28 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     }
   }
 
+  function renderLanguageFacet(items, searching) {
+    const options = shadow.getElementById('language-list');
+    const search = shadow.getElementById('language-facet-search');
+    const heading = shadow.getElementById('language-facet-label');
+    if (!options || !search || !heading) return;
+    const counts = new Map();
+    for (const item of items) {
+      for (const language of item.languages) counts.set(language, (counts.get(language) || 0) + 1);
+    }
+    const selectedCount = state.languages.length;
+    const label = selectedCount ? t('编程语言 · ' + selectedCount, 'Languages · ' + selectedCount) : t('编程语言', 'Languages');
+    const trigger = shadow.getElementById('language-facet-toggle') || heading;
+    setText(trigger.firstElementChild, label);
+    heading.parentElement.classList.toggle('is-filtered', selectedCount > 0);
+    const formats = searching ? fileFormats.filter(({ name }) => counts.has(name))
+      .sort((first, second) => counts.get(second.name) - counts.get(first.name)) : fileFormats;
+    languageFacetData.set(options, { counts, total: items.length, formats });
+    renderLanguageFacetOptions(options, search);
+  }
+
   function renderLibraryResults() {
+    cancelLibraryRenderFrame();
     const results = shadow.getElementById('library-results');
     if (!results) return;
     results.replaceChildren();
@@ -2520,7 +2575,8 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     }).format(date);
   }
 
-  const unfoldedCards = new WeakSet();
+  const unfoldedCards = new Set();
+  const maxUnfoldedCards = 200;
 
   function gistCard(item) {
     const card = element('article', 'card');
@@ -2581,13 +2637,17 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       tags.append(chip);
     }
     if (overflow.length) {
+      const key = normalizedPathname(item.path);
       const toggle = button('', () => {
-        if (unfoldedCards.has(item)) unfoldedCards.delete(item);
-        else unfoldedCards.add(item);
+        if (unfoldedCards.has(key)) unfoldedCards.delete(key);
+        else {
+          if (unfoldedCards.size >= maxUnfoldedCards) unfoldedCards.delete(unfoldedCards.values().next().value);
+          unfoldedCards.add(key);
+        }
         update();
       }, 'tag-chip chip-toggle');
       function update() {
-        const expanded = unfoldedCards.has(item);
+        const expanded = unfoldedCards.has(key);
         for (const chip of overflow) chip.hidden = !expanded;
         toggle.setAttribute('aria-expanded', String(expanded));
         setText(toggle, expanded ? t('收起', 'Show less') : '+' + overflow.length);
@@ -3025,7 +3085,8 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
   function toLibrary() {
     state.detailRequest++;
     state.detail = null;
-    state.draft = null;
+    clearDraft();
+    clearCommentDraft();
     state.view = 'library';
     if (!usingPublicSearch()) syncLibrary(libraryCache.get(librarySource(state.scope)));
     render();
@@ -3113,11 +3174,14 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     const owner = match[1];
     const editable = owner.toLowerCase() === login.toLowerCase();
     const sameDetail = state.detail?.path === path;
-    state.draft = null;
+    clearDraft();
     state.selection = selection;
     if (!sameDetail) {
+      detachCommentDraft();
       state.markdownView = false;
       state.commentDraft = { body: '', uploading: false, status: '' };
+    } else {
+      state.commentDraft ||= { body: '', uploading: false, status: '' };
     }
     state.detail = { path, pending: true, openInEditor: edit };
     state.view = 'detail';
@@ -3126,8 +3190,23 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       const [native, page] = await Promise.all([editable ? getNativeForm(path) : null, requestPage(path)]);
       if (requestId !== state.detailRequest) return;
       const publicFiles = nativePageFiles(page.doc);
-      const files = native ? native.files.map(file => ({ ...publicFiles.find(entry => entry.name === file.name), ...file })) :
-        await Promise.all(publicFiles.map(readPublicFile));
+      let files;
+      if (native) {
+        const publicByName = new Map();
+        for (const entry of publicFiles) {
+          const bucket = publicByName.get(entry.name);
+          if (bucket) bucket.items.push(entry);
+          else publicByName.set(entry.name, { items: [entry], index: 0 });
+        }
+        files = native.files.map(file => {
+          const bucket = publicByName.get(file.name);
+          if (!bucket) return { ...file };
+          const entry = bucket.items[Math.min(bucket.index++, bucket.items.length - 1)];
+          return { ...entry, ...file };
+        });
+      } else {
+        files = await Promise.all(publicFiles.map(readPublicFile));
+      }
       if (requestId !== state.detailRequest) return;
       if (!files.length) throw uiError(t('GitHub 未返回可查看的文件。', 'GitHub did not return any files to display.'));
       const detailsDescription = page.doc.querySelector('.gist-content [itemprop="about"], .gist-content .gist-description, .gist-description');
@@ -3198,7 +3277,10 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     try {
       await postNativeForm(form, values);
       if (state.detail === item) {
-        if (values?.['comment[body]']) state.commentDraft = { body: '', uploading: false, status: '' };
+        if (values?.['comment[body]']) {
+          detachCommentDraft();
+          state.commentDraft = { body: '', uploading: false, status: '' };
+        }
         await openDetail(item.path, null, { selection });
         if (verify && !verify(state.detail)) throw uiError(t('GitHub 返回的状态未更新，请到 GitHub 原页面确认。', 'GitHub did not reflect the change. Check the original Gist.'));
       }
@@ -3228,6 +3310,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       cache: 'no-store', mode: 'same-origin', credentials: 'same-origin', signal: AbortSignal.timeout(20000),
     });
     if (check.status !== 404) throw uiError(t('GitHub 未确认删除，请打开 GitHub 原页面检查。', 'GitHub did not confirm deletion. Check the original Gist.'));
+    unfoldedCards.delete(normalizedPathname(item.path));
     invalidateLibrary();
     if (usingPublicSearch()) void startPublicSearch(publicSearch?.page);
     toLibrary();
@@ -3675,7 +3758,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
   }
 
   function commentComposer(item) {
-    const draft = state.commentDraft;
+    const draft = state.commentDraft ||= { body: '', uploading: false, status: '' };
     const form = element('form', 'comment-form');
     const area = element('textarea');
     attr(area, 'placeholder', t('发表评论，支持 Markdown', 'Write a comment using Markdown'));
@@ -3706,7 +3789,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       const end = area.selectionEnd;
       draft.uploading = true;
       draft.status = t('正在上传附件…', 'Uploading attachments…');
-      draft.update();
+      draft.update?.();
       const links = [];
       const errors = [];
       for (const file of files) {
@@ -3727,7 +3810,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       const success = links.length ? t(`已添加 ${links.length} 个附件。`, `Added ${links.length} ${links.length === 1 ? 'attachment' : 'attachments'}. `) : '';
       const failed = t(errors.length + ' 个附件上传失败。', errors.length + ' failed to upload. ');
       draft.status = errors.length ? () => textOf(success) + failed() + textOf(errors[0]) : success;
-      draft.update();
+      draft.update?.();
       if (caret !== undefined && area.isConnected && shadow.activeElement === area) area.setSelectionRange(caret, caret);
     }
 
@@ -3826,58 +3909,94 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
   }
 
   function syncTabOverflow(tabs) {
-    const overflow = tabs.scrollWidth - tabs.clientWidth;
+    if (!tabs?.isConnected) return;
+    const scrollWidth = tabs.scrollWidth;
+    const clientWidth = tabs.clientWidth;
+    const scrollLeft = tabs.scrollLeft;
+    const overflow = scrollWidth - clientWidth;
+    const compact = compactLayout.matches;
     const strip = tabs.parentElement?.classList.contains('tab-strip') ? tabs.parentElement : tabs;
     const prev = strip.querySelector?.('.tab-scroll-prev');
     const next = strip.querySelector?.('.tab-scroll-next');
-    const compact = matchMedia('(max-width:550px)').matches;
     if (overflow <= 1) {
-      tabs.removeAttribute('data-overflow');
-      strip.removeAttribute('data-overflow');
-      if (prev) prev.hidden = true;
-      if (next) next.hidden = true;
+      if (tabs.hasAttribute('data-overflow')) tabs.removeAttribute('data-overflow');
+      if (strip !== tabs && strip.hasAttribute('data-overflow')) strip.removeAttribute('data-overflow');
+      if (prev && !prev.hidden) prev.hidden = true;
+      if (next && !next.hidden) next.hidden = true;
       return;
     }
-    const start = tabs.scrollLeft > 1;
-    const end = tabs.scrollLeft < overflow - 1;
+    const start = scrollLeft > 1;
+    const end = scrollLeft < overflow - 1;
     const value = start && end ? 'both' : start ? 'start' : 'end';
-    tabs.dataset.overflow = value;
-    strip.dataset.overflow = value;
+    if (tabs.dataset.overflow !== value) tabs.dataset.overflow = value;
+    if (strip !== tabs && strip.dataset.overflow !== value) strip.dataset.overflow = value;
     if (prev) {
-      prev.hidden = compact;
-      prev.disabled = !start;
+      if (prev.hidden !== compact) prev.hidden = compact;
+      if (prev.disabled !== !start) prev.disabled = !start;
     }
     if (next) {
-      next.hidden = compact;
-      next.disabled = !end;
+      if (next.hidden !== compact) next.hidden = compact;
+      if (next.disabled !== !end) next.disabled = !end;
     }
   }
 
   function revealSelectedTab(tabs) {
+    if (!tabs?.isConnected) return;
     const selected = tabs.querySelector('[aria-pressed="true"]');
-    if (!selected) return;
-    const tab = selected.closest('.draft-tab') || selected;
-    const tabsBox = tabs.getBoundingClientRect();
-    const tabBox = tab.getBoundingClientRect();
-    const inset = matchMedia('(max-width:550px)').matches ? 20 : 28;
-    if (tabBox.left < tabsBox.left + inset) tabs.scrollLeft -= tabsBox.left + inset - tabBox.left;
-    else if (tabBox.right > tabsBox.right - inset) tabs.scrollLeft += tabBox.right - (tabsBox.right - inset);
-    if (tabs.scrollLeft < 0) tabs.scrollLeft = 0;
+    if (selected) {
+      const tab = selected.closest('.draft-tab') || selected;
+      const tabsBox = tabs.getBoundingClientRect();
+      const tabBox = tab.getBoundingClientRect();
+      const currentLeft = tabs.scrollLeft;
+      const inset = compactLayout.matches ? 20 : 28;
+      let nextLeft = currentLeft;
+      if (tabBox.left < tabsBox.left + inset) nextLeft -= tabsBox.left + inset - tabBox.left;
+      else if (tabBox.right > tabsBox.right - inset) nextLeft += tabBox.right - (tabsBox.right - inset);
+      if (nextLeft < 0) nextLeft = 0;
+      if (nextLeft !== currentLeft) tabs.scrollLeft = nextLeft;
+    }
     syncTabOverflow(tabs);
   }
 
   function watchTabOverflow(tabs) {
     if (!tabs) return;
-    if (tabs.dataset.overflowWatch) {
-      revealSelectedTab(tabs);
-      return;
+    let watcher = tabOverflowWatchers.get(tabs);
+    if (!watcher) {
+      let frame;
+      const cancelFrame = () => {
+        if (frame !== undefined) {
+          cancelAnimationFrame(frame);
+          frame = undefined;
+        }
+      };
+      const sync = () => {
+        if (!tabs.isConnected) return;
+        syncTabOverflow(tabs);
+      };
+      const scheduleReveal = () => {
+        cancelFrame();
+        if (tabs.isConnected) revealSelectedTab(tabs);
+        frame = requestAnimationFrame(() => {
+          frame = undefined;
+          if (!tabs.isConnected) return;
+          revealSelectedTab(tabs);
+        });
+      };
+      const observer = new ResizeObserver(sync);
+      tabs.addEventListener('scroll', sync, { passive: true });
+      observer.observe(tabs);
+      const dispose = () => {
+        cancelFrame();
+        tabs.removeEventListener('scroll', sync, { passive: true });
+        observer.disconnect();
+        tabOverflowWatchers.delete(tabs);
+        activeTabOverflowDisposers.delete(dispose);
+      };
+      watcher = { scheduleReveal, dispose };
+      tabOverflowWatchers.set(tabs, watcher);
+      activeTabOverflowDisposers.add(dispose);
     }
-    tabs.dataset.overflowWatch = '';
-    const sync = () => syncTabOverflow(tabs);
-    tabs.addEventListener('scroll', sync, { passive: true });
-    new ResizeObserver(sync).observe(tabs);
-    revealSelectedTab(tabs);
-    requestAnimationFrame(() => revealSelectedTab(tabs));
+    watcher.scheduleReveal();
   }
 
   function fileTabs(files, select) {
@@ -3969,7 +4088,10 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
   function newGist(fromNative = false, content = '') {
     if (state.view === 'library') state.libraryScroll = dialog.scrollTop;
     state.detailRequest++;
-    if (fromNative || state.detail?.pending) state.detail = null;
+    if (fromNative || state.detail?.pending) {
+      state.detail = null;
+      clearCommentDraft();
+    }
     const activeTag = !fromNative && state.tag && state.items.flatMap(item => item.tags).find(tag => tagKey(tag) === state.tag);
     beginDraft({
       path: '', title: '', tags: activeTag ? [activeTag] : [],
@@ -3997,7 +4119,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
         toLibrary();
         return;
       }
-      state.draft = null;
+      clearDraft();
       state.selection = state.previousSelection;
       state.view = 'detail';
       render();
@@ -4580,7 +4702,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
   }
 
   function renderEditFile(editor, tools, rename, startRename) {
-    editorResizeObserver?.disconnect();
+    disposeEditorObserver();
     const draft = state.draft;
     const file = draft.files[state.selection];
     const body = element('div', 'editor-body');
