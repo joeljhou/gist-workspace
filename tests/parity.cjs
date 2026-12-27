@@ -7,6 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { chromium } = require(process.env.GIST_PLAYWRIGHT || 'playwright');
 const checkCommentRaces = require('./comment-races.cjs');
+const checkListing = require('./listing.cjs');
 const samples = require('./language-samples.json');
 
 const origin = 'https://gist.github.com';
@@ -570,6 +571,7 @@ async function run(mode) {
 
     await checkBidirectionalRouting(page);
     await checkCommentRaces(browser);
+    await checkListing(browser);
 
     const external = await browser.newPage();
     await external.goto('https://other.test/');

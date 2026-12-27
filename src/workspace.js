@@ -5,7 +5,7 @@
 
   const platform = globalThis.gistWorkspacePlatform;
   const { preferences } = platform;
-  const { menus } = globalThis.gistWorkspaceLocale;
+  const { menus, listing } = globalThis.gistWorkspaceLocale;
 
   // Bind only UI strings. Gist content, filenames and typed text are never translated.
   // Updating individual text nodes keeps editor undo stacks, selections and open dialogs intact.
@@ -174,12 +174,13 @@
       .slice(0, 10).map(line => line.textContent.trim()).join('\n');
     const preview = code || markdown || row.querySelector('.blob')?.textContent.trim().slice(0, 850) || '';
     const count = suffix => meta.querySelector('a[href$="' + suffix + '"]')?.textContent.trim().split(/\s+/)[0] || '0';
+    const fileCount = Number.parseInt(meta.querySelector('a:has(.octicon-code-square)')?.textContent.trim(), 10) || 1;
     return {
       ...summary, path, owner: match[1], filename,
       avatar: [...row.querySelectorAll('img.avatar, img.avatar-user')].find(img =>
         img.alt.toLowerCase() === '@' + match[1].toLowerCase())?.getAttribute('src'),
       languages: [detectLanguage(filename, preview).name],
-      fileCount: Number.parseInt(meta.querySelector('a:has(.octicon-code-square)')?.textContent.trim(), 10) || 1,
+      fileCount, enrichmentStatus: fileCount > 1 ? 'notRequested' : 'complete',
       isPublic: !secretLabel(meta),
       date: meta.querySelector('relative-time')?.getAttribute('datetime'),
       preview,
@@ -214,48 +215,93 @@
     return { items, next };
   }
 
-  async function readListingFiles(item, signal) {
-    try {
-      const { doc } = await requestPage(item.path, {
-        signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]),
-      });
-      const files = nativePageFiles(doc, 32);
-      if (!files.length) return item;
-      const languages = [...new Set(files.map(file => detectLanguage(file.name, file.visibleCode).name))];
-      return { ...item, languages };
-    } catch {
-      return item;
+  async function readListingFiles(item, signal, retry) {
+    const { doc, url } = await requestPage(item.path, {
+      signal: AbortSignal.any([signal, AbortSignal.timeout(retry ? 25000 : 18000)]),
+    });
+    if (normalizedPathname(url.pathname) !== normalizedPathname(item.path)) throw uiError(t(...listing.missingFiles));
+    const files = nativePageFiles(doc, 32);
+    if (!files.length) throw uiError(t(...listing.missingFiles));
+    const languages = files.map(file => detectLanguage(file.name, file.visibleCode).name);
+    const partial = files.length < item.fileCount;
+    return {
+      languages: [...new Set(partial ? [...item.languages, ...languages] : languages)],
+      enrichmentStatus: partial ? 'partial' : 'complete',
+      enrichmentError: partial ? t(...listing.missingFiles) : null,
+    };
+  }
+
+  const listingDetails = { active: 0, limit: 4, failures: 0, fast: 0, foreground: [], background: [] };
+
+  function enrichmentFailed(item) {
+    return item.enrichmentStatus === 'failed' || item.enrichmentStatus === 'partial';
+  }
+
+  // Change only the launch rate. Never interrupt useful reads to enforce a lower limit.
+  function adjustListingConcurrency(elapsed, failed) {
+    const queue = listingDetails;
+    queue.failures = failed ? queue.failures + 1 : 0;
+    if (failed || elapsed > 4000) {
+      queue.fast = 0;
+      if (queue.failures >= 2) queue.limit = 1;
+      else if (elapsed > 4000) queue.limit = Math.min(2, queue.limit);
+    } else if (queue.limit < 4 && ++queue.fast >= 3) {
+      queue.limit++;
+      queue.fast = 0;
     }
   }
 
-  const listingDetails = { active: 0, foreground: [], background: [] };
+  async function runListingDetail({ item, source, signal, retry }) {
+    item.enrichmentStatus = 'active';
+    const started = performance.now();
+    try {
+      const update = await readListingFiles(item, signal, retry);
+      if (signal.aborted) return;
+      Object.assign(item, update);
+    } catch (error) {
+      if (signal.aborted) return;
+      item.enrichmentStatus = 'failed';
+      item.enrichmentError = errorMessage(error);
+    }
+    adjustListingConcurrency(performance.now() - started, enrichmentFailed(item));
+    if (source === currentListing()) renderLoadedLibrary();
+  }
 
   function drainListingDetails() {
-    while (listingDetails.active < 4) {
+    while (listingDetails.active < listingDetails.limit) {
       const job = listingDetails.foreground.shift() || listingDetails.background.shift();
       if (!job) return;
-      const { item, signal, resolve } = job;
-      if (signal.aborted) {
-        resolve(item);
-        continue;
-      }
+      if (job.signal.aborted) continue;
       listingDetails.active++;
-      void readListingFiles(item, signal).then(resolve).finally(() => {
+      void runListingDetail(job).finally(() => {
         listingDetails.active--;
         drainListingDetails();
       });
     }
   }
 
-  function enrichListingItems(items, signal, foreground = false) {
-    const queue = foreground ? listingDetails.foreground : listingDetails.background;
-    return Promise.all(items.map(item => {
-      if (item.fileCount <= 1 || signal.aborted) return item;
-      return new Promise(resolve => {
-        queue.push({ item, signal, resolve });
-        drainListingDetails();
-      });
-    }));
+  function enrichListingItems(source, items, { retry = false, resume = false } = {}) {
+    const { signal } = source.controller;
+    if (signal.aborted) return;
+    const queue = retry || source === publicSearch ? listingDetails.foreground : listingDetails.background;
+    for (const item of items) {
+      if (item.enrichmentStatus !== 'notRequested' && !((retry || resume) && enrichmentFailed(item))) continue;
+      item.enrichmentStatus = 'queued';
+      item.enrichmentError = null;
+      queue.push({ item, source, signal, retry });
+    }
+    drainListingDetails();
+  }
+
+  function abortListing(source) {
+    const { signal } = source.controller;
+    source.controller.abort();
+    listingDetails.foreground = listingDetails.foreground.filter(job => job.signal !== signal);
+    listingDetails.background = listingDetails.background.filter(job => job.signal !== signal);
+    // A refresh can retain the previous rows until the first page succeeds.
+    for (const item of source.items || []) {
+      if (item.enrichmentStatus === 'active' || item.enrichmentStatus === 'queued') item.enrichmentStatus = 'notRequested';
+    }
   }
 
   function readNativeFiles(form) {
@@ -342,6 +388,7 @@
   const libraryCache = new Map();
   const libraryTagSuggestions = new WeakMap();
   const languageFacetData = new WeakMap();
+  const cardItems = new WeakMap();
   const tabOverflowWatchers = new WeakMap();
   const activeTabOverflowDisposers = new Set();
   const wordWrapSetting = 'wordWrap';
@@ -353,8 +400,8 @@
   let libraryRenderFrame;
   let mobileFiltersExpanded = false;
   const state = {
-    open: false, view: 'library', items: [], next: null, loading: false, loaded: false,
-    error: '', tag: '', query: '', publicQuery: '', detail: null, draft: null, draftStart: '',
+    open: false, view: 'library', tag: '', query: '', publicQuery: '',
+    detail: null, draft: null, draftStart: '',
     draftFromNative: false, commentDraft: null,
     selection: 0, saving: false, detailRequest: 0, wordWrap: true, libraryScroll: 0,
     scope: 'mine', page: 1, visibility: 'all', languages: [],
@@ -556,6 +603,12 @@ input.dropdown-trigger{border-color:var(--dropdown-edge);background:var(--input)
 .facet-option input{margin:0;flex:none;width:15px;height:15px}
 .facet-count{margin-left:auto;color:var(--muted);font:11px var(--mono)}
 .facet-empty,.format-empty{padding:9px;color:var(--muted);font-size:13px}
+.language-progress,.language-failure,.scan-error{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:12px}
+.language-progress{margin-bottom:8px;color:var(--muted)}
+.language-progress.has-failures,.language-failure{color:var(--warning)}
+.language-progress .btn,.language-failure .btn,.scan-error .btn{--control-height:28px;padding-inline:8px;font-size:12px}
+.language-failure{flex-basis:100%}
+@media(min-width:551px){.language-panel .language-progress{display:none}}
 .grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px}
 .language-results .grid{grid-template-columns:repeat(2,minmax(0,1fr))}
 .card{display:flex;flex-direction:column;gap:10px;min-width:0;padding:12px;border:1px solid var(--line);border-radius:var(--radius);background:var(--surface)}
@@ -1570,6 +1623,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     disposeTabOverflowWatchers();
     cancelLibraryRenderFrame();
     syncWordWrap = undefined;
+    pauseLibrary();
     stopPublicSearch();
     state.detailRequest++;
     state.open = false;
@@ -1633,93 +1687,84 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     if (libraryRenderFrame !== undefined || !state.open || state.view !== 'library') return;
     libraryRenderFrame = requestAnimationFrame(() => {
       libraryRenderFrame = undefined;
-      if (state.open && state.view === 'library') renderLibraryResults();
+      if (state.open && state.view === 'library') renderLibraryResults({ keepCards: true });
     });
   }
 
-  function syncLibrary(entry) {
-    Object.assign(state, {
-      items: entry?.items || [],
-      loaded: Boolean(entry?.loaded),
-      loading: Boolean(entry?.loading),
-      error: entry?.error || '',
-    });
+  function currentListing() {
+    return usingPublicSearch() ? publicSearch : libraryCache.get(librarySource(state.scope));
   }
 
   function invalidateLibrary(scope) {
     for (const [source, entry] of libraryCache) {
       if (scope && source !== scope) continue;
-      entry.controller.abort();
+      abortListing(entry);
       libraryCache.delete(source);
     }
   }
 
+  function pauseLibrary() {
+    const entry = libraryCache.get(librarySource(state.scope));
+    if (!entry || entry.controller.signal.aborted) return;
+    abortListing(entry);
+    if (entry.baseStatus === 'reading') entry.baseStatus = 'paused';
+  }
+
+  // Commit the cursor with the page, so interrupted reads resume at the first
+  // uncommitted URL. The scan promise covers pagination only.
   async function scanLibrary(entry) {
     const { scope, sort, controller } = entry;
     const { signal } = controller;
-    const results = new Map();
-    const seen = new Set();
-    const enrichments = [];
-    const isCurrent = () => scope === librarySource(state.scope) && libraryCache.get(scope) === entry && !usingPublicSearch();
-    const publish = () => {
-      entry.items = [...results.values()];
-      entry.loaded = true;
-      if (isCurrent()) {
-        syncLibrary(entry);
-        renderLoadedLibrary();
-      }
-    };
-    let path = null;
+    entry.baseStatus = 'reading';
+    entry.error = '';
     try {
       do {
+        const path = entry.next;
         const result = await readLibrary(path, scope, sort, signal);
         signal.throwIfAborted();
-        for (const item of result.items) if (!results.has(item.path)) results.set(item.path, item);
-        publish();
-        const multiFileItems = result.items.filter(item => item.fileCount > 1 && results.get(item.path) === item);
-        if (multiFileItems.length) {
-          enrichments.push(enrichListingItems(multiFileItems, signal).then(items => {
-            if (signal.aborted) return;
-            for (const item of items) results.set(item.path, item);
-            publish();
-          }));
+        if (!entry.seen.size) entry.items = [];
+        const added = [];
+        for (const item of result.items) {
+          if (entry.paths.has(item.path)) continue;
+          entry.paths.add(item.path);
+          entry.items.push(item);
+          added.push(item);
         }
-        path = result.next;
-        if (!path || seen.has(path)) break;
-        seen.add(path);
-      } while (path);
+        enrichListingItems(entry, added);
+        if (result.next && (result.next === path || entry.seen.has(result.next))) {
+          throw uiError(t(...listing.repeatedPage));
+        }
+        entry.seen.add(path);
+        entry.next = result.next;
+        if (entry === currentListing()) renderLoadedLibrary();
+      } while (entry.next);
+      entry.baseStatus = 'complete';
     } catch (error) {
-      if (!signal.aborted) entry.error = errorMessage(error);
-    } finally {
-      await Promise.all(enrichments);
-      entry.loading = false;
-      if (!signal.aborted && isCurrent()) {
-        syncLibrary(entry);
-        renderLoadedLibrary();
-      }
+      if (signal.aborted) return;
+      entry.baseStatus = entry.seen.size ? 'partial' : 'failed';
+      entry.error = errorMessage(error);
     }
+    if (entry === currentListing()) renderLoadedLibrary();
   }
 
-  function loadLibrary({ force = false } = {}) {
+  function loadLibrary({ force = false, resume = false } = {}) {
     if (usingPublicSearch()) return;
     const scope = librarySource(state.scope);
     const sort = scope === 'starred' ? state.starredSort : state.personalSort;
-    const previous = libraryCache.get(scope);
-    const cached = previous?.sort === sort ? previous : null;
-    if (!force && cached && !cached.error) {
-      syncLibrary(cached);
-      renderLoadedLibrary();
-      return cached.promise;
+    let entry = libraryCache.get(scope);
+    if (force || entry?.sort !== sort) {
+      if (entry) abortListing(entry);
+      entry = {
+        scope, sort, controller: new AbortController(), error: '', baseStatus: 'idle',
+        items: entry?.sort === sort ? entry.items : [], paths: new Set(), seen: new Set(), next: null,
+      };
+      libraryCache.set(scope, entry);
+    } else {
+      if (entry.controller.signal.aborted) entry.controller = new AbortController();
+      if (entry.seen.size) enrichListingItems(entry, entry.items, { resume });
     }
-    previous?.controller.abort();
-    const entry = {
-      scope, sort, controller: new AbortController(), error: '',
-      loading: true, items: cached?.items || [], loaded: Boolean(cached?.loaded),
-    };
-    libraryCache.set(scope, entry);
-    syncLibrary(entry);
+    if (entry.baseStatus !== 'reading' && entry.baseStatus !== 'complete') entry.promise = scanLibrary(entry);
     renderLoadedLibrary();
-    entry.promise = scanLibrary(entry);
     return entry.promise;
   }
 
@@ -1728,7 +1773,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
   }
 
   function refreshingLibrary() {
-    return usingPublicSearch() ? Boolean(publicSearch?.loading) : state.loading;
+    return currentListing()?.baseStatus === 'reading';
   }
 
   function libraryFilterQuery() {
@@ -1745,26 +1790,25 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     clearTimeout(refineTimer);
     refineTimer = undefined;
     if (!publicSearch) return;
-    publicSearch.controller.abort();
+    abortListing(publicSearch);
     publicSearch = undefined;
   }
 
   function libraryItems() {
-    if (!usingPublicSearch()) return state.items;
+    if (!usingPublicSearch()) return currentListing()?.items || [];
     if (!publicSearch) return [];
     if (!refiningPublicSearch()) return publicSearch.results.get(publicSearch.page)?.items || [];
     const items = new Map();
     const pages = [...publicSearch.results.entries()].sort(([first], [second]) => first - second);
     for (const [, result] of pages) {
       for (const item of result.items) {
-        if (state.languages.length && !result.enriched && item.fileCount > 1) continue;
         if (!items.has(item.path)) items.set(item.path, item);
       }
     }
     return [...items.values()];
   }
 
-  async function readPublicPage(request, page, includeFileDetails) {
+  async function readPublicPage(request, page) {
     if (!request.results.has(page) && !request.pending.has(page)) {
       const url = sameSite('/search');
       url.searchParams.set('q', request.query);
@@ -1785,19 +1829,17 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
           if (count) request.total = Number(count[1].replace(/,/g, ''));
           const marker = doc.querySelector('.pagination [data-total-pages]');
           request.pages = Number(marker?.dataset.totalPages) || request.pages;
-          const result = { items, enriched: items.every(item => item.fileCount <= 1) };
+          // The same Gist may occur on more than one changing result page.
+          const result = { items: items.map(item => {
+            if (!request.byPath.has(item.path)) request.byPath.set(item.path, item);
+            return request.byPath.get(item.path);
+          }) };
           request.results.set(page, result);
           return result;
         }).finally(() => request.pending.delete(page));
       request.pending.set(page, pending);
     }
-    const result = request.results.get(page) || await request.pending.get(page);
-    if (includeFileDetails && !result.enriched) {
-      result.details ||= enrichListingItems(result.items, request.controller.signal, true)
-        .then(items => { result.items = items; result.enriched = true; });
-      await result.details;
-    }
-    return result;
+    return request.results.get(page) || request.pending.get(page);
   }
 
   function renderPublicResults(request) {
@@ -1808,46 +1850,37 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     clearTimeout(refineTimer);
     refineTimer = undefined;
     const request = publicSearch;
-    if (!request || !refiningPublicSearch() || request.scanning || request.loading || request.error) return;
-    const morePages = request.results.size < request.pages;
-    const needsDetails = state.languages.length && [...request.results.values()].some(result => !result.enriched);
-    if (!morePages && !needsDetails) return;
+    if (!request || !refiningPublicSearch() || request.baseStatus === 'reading' || request.error) return;
+    if (state.languages.length) enrichListingItems(request, request.byPath.values());
+    if (request.scanning) return;
+    if (request.results.size >= request.pages) {
+      // A manual page change may have filled the gap left by a failed scan.
+      if (request.refineError) {
+        request.refineError = '';
+        renderLoadedLibrary();
+      }
+      return;
+    }
     refineTimer = setTimeout(() => {
       refineTimer = undefined;
-      void scanPublicResults();
+      void scanPublicResults(request);
     }, 150);
     renderLoadedLibrary();
   }
 
-  async function scanPublicResults() {
-    const request = publicSearch;
-    if (!request || !refiningPublicSearch() || request.scanning || request.loading || request.error) return;
+  async function scanPublicResults(request) {
+    if (request !== publicSearch || !refiningPublicSearch() || request.scanning || request.baseStatus === 'reading') return;
     request.scanning = true;
     request.refineError = '';
     renderLoadedLibrary();
-    let prefetched;
     try {
-      while (request === publicSearch && refiningPublicSearch()) {
-        const needsDetails = state.languages.length > 0;
-        let page = 1;
-        while (page <= request.pages) {
-          const result = request.results.get(page);
-          if (!result || (needsDetails && !result.enriched)) break;
-          page++;
-        }
-        if (page > request.pages) break;
-        const result = await (prefetched?.page === page ? prefetched.promise : readPublicPage(request, page, false));
-        prefetched = null;
-        if (request === publicSearch && state.languages.length && !result.enriched) {
-          // Keep at most one search page ahead while the active page's languages are read.
-          if (page < request.pages && !request.results.has(page + 1)) {
-            const promise = readPublicPage(request, page + 1, false);
-            void promise.catch(() => {}); // Later awaited if the user keeps this filter.
-            prefetched = { page: page + 1, promise };
-          }
-          await readPublicPage(request, page, true);
-        }
-        if (request === publicSearch && refiningPublicSearch()) renderLoadedLibrary();
+      for (let page = 1; page <= request.pages; page++) {
+        if (!refiningPublicSearch() || request !== publicSearch) break;
+        if (request.results.has(page)) continue;
+        const result = await readPublicPage(request, page);
+        if (request !== publicSearch || !refiningPublicSearch()) break;
+        if (state.languages.length) enrichListingItems(request, result.items);
+        renderLoadedLibrary();
       }
     } catch (error) {
       if (!request.controller.signal.aborted) request.refineError = errorMessage(error);
@@ -1859,37 +1892,33 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
 
   async function startPublicSearch(page = 1, { focusPage = false, reuse = false } = {}) {
     if (!reuse || !publicSearch) {
+      pauseLibrary();
       stopPublicSearch();
       publicSearch = {
         query: state.publicQuery, sort: state.publicSort, page, total: null, pages: 1,
-        results: new Map(), pending: new Map(), controller: new AbortController(),
+        results: new Map(), byPath: new Map(), pending: new Map(), controller: new AbortController(),
       };
     }
     const request = publicSearch;
     const load = Symbol();
     request.activeLoad = load;
     request.page = page;
-    request.loading = true;
+    request.baseStatus = 'reading';
     request.error = '';
     renderPublicResults(request);
-    let loaded = false;
     try {
-      await readPublicPage(request, page, false);
-      loaded = true;
+      const result = await readPublicPage(request, page);
+      if (request !== publicSearch || request.activeLoad !== load) return;
+      request.baseStatus = 'complete';
+      enrichListingItems(request, result.items);
     } catch (error) {
-      if (!request.controller.signal.aborted && request.activeLoad === load) request.error = errorMessage(error);
-    } finally {
-      if (request === publicSearch && request.activeLoad === load) {
-        request.loading = false;
-        renderPublicResults(request);
-        if (focusPage && state.view === 'library') shadow.getElementById('page-' + page)?.focus({ preventScroll: true });
-        void refinePublicResults();
-      }
+      if (request !== publicSearch || request.activeLoad !== load) return;
+      request.error = errorMessage(error);
+      request.baseStatus = 'failed';
     }
-    if (loaded && request === publicSearch && request.activeLoad === load) {
-      await readPublicPage(request, page, true);
-      if (request === publicSearch && request.activeLoad === load) renderLoadedLibrary();
-    }
+    renderPublicResults(request);
+    if (focusPage && state.view === 'library') shadow.getElementById('page-' + page)?.focus({ preventScroll: true });
+    refinePublicResults();
   }
 
   function avatar(url, owner = login) {
@@ -1913,6 +1942,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
 
   function openScope(scope, query, sort) {
     const changed = scope !== state.scope;
+    if (librarySource(scope) !== librarySource(state.scope)) pauseLibrary();
     if (changed) {
       mobileFiltersExpanded = false;
       stopPublicSearch();
@@ -2334,7 +2364,8 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
         close();
       }
     });
-    libraryTagSuggestions.set(search, values => {
+    libraryTagSuggestions.set(search, (values, keepCards) => {
+      if (keepCards && values.length === tags.length && values.every((value, index) => value === tags[index])) return;
       tags = values;
       if (!popup.hidden && !composing) showMatches();
     });
@@ -2360,7 +2391,9 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     options.setAttribute('role', 'group');
     attr(options, 'aria-label', t('编程语言选项', 'Language options'));
     search.addEventListener('input', () => renderLanguageFacetOptions(options, search));
-    body.append(search, options);
+    const progress = element('div', 'language-progress');
+    progress.id = 'language-facet-progress';
+    body.append(search, progress, options);
     panel.append(heading);
     if (byLanguage) {
       body.id = 'language-facet-body';
@@ -2425,14 +2458,16 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       label.append(checkbox, element('span', '', name), count);
       options.append(label);
     }
-    if (options.childElementCount === 1) options.append(element('p', 'facet-empty', t('没有匹配的语言', 'No matching languages')));
+    if (options.childElementCount === 1 && !data.incomplete) {
+      options.append(element('p', 'facet-empty', t('没有匹配的语言', 'No matching languages')));
+    }
     options.scrollTop = scroll;
     if (focusedLanguage !== undefined) {
       [...options.querySelectorAll('[data-language]')].find(control => control.dataset.language === focusedLanguage)?.focus({ preventScroll: true });
     }
   }
 
-  function renderLanguageFacet(items, searching) {
+  function renderLanguageFacet(items, searching, incomplete, keepCards) {
     const options = shadow.getElementById('language-list');
     const search = shadow.getElementById('language-facet-search');
     const heading = shadow.getElementById('language-facet-label');
@@ -2446,25 +2481,60 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     const trigger = shadow.getElementById('language-facet-toggle') || heading;
     setText(trigger.firstElementChild, label);
     heading.parentElement.classList.toggle('is-filtered', selectedCount > 0);
-    const formats = searching ? fileFormats.filter(({ name }) => counts.has(name))
-      .sort((first, second) => counts.get(second.name) - counts.get(first.name)) : fileFormats;
-    languageFacetData.set(options, { counts, total: items.length, formats });
+    const formats = searching ? fileFormats.filter(({ name }) => counts.has(name) || state.languages.includes(name))
+      .sort((first, second) => (counts.get(second.name) || 0) - (counts.get(first.name) || 0)) : fileFormats;
+    const previous = languageFacetData.get(options);
+    languageFacetData.set(options, { counts, total: items.length, formats, incomplete });
+    // A background completion usually changes counts only. Keep any focused
+    // checkbox in place, including when the list is filtered by the search box.
+    if (keepCards && previous && previous.incomplete === incomplete && formats.length === previous.formats.length &&
+        formats.every((format, index) => format === previous.formats[index])) {
+      for (const input of options.querySelectorAll('[data-language]')) {
+        const name = input.dataset.language;
+        const count = name ? input.parentElement.lastElementChild : input.lastElementChild;
+        const next = String(name ? counts.get(name) || 0 : items.length);
+        if (count.textContent !== next) count.textContent = next;
+      }
+      return;
+    }
     renderLanguageFacetOptions(options, search);
   }
 
-  function renderLibraryResults() {
+  function retryLanguages(source, items) {
+    if (source !== currentListing() || source.controller.signal.aborted) return;
+    enrichListingItems(source, items, { retry: true });
+    renderLoadedLibrary();
+  }
+
+  function renderLanguageProgress(container, source, pending, failed, retryable) {
+    container.replaceChildren();
+    container.hidden = !pending && !failed;
+    if (container.hidden) return;
+    container.classList.toggle('has-failures', failed > 0);
+    container.append(element('span', '', t(...listing.progress(pending, failed))));
+    if (retryable.length) {
+      const retry = button(t(...(failed ? listing.retryAll : listing.load)), () => retryLanguages(source, retryable), 'btn retry-languages');
+      container.append(retry);
+    }
+  }
+
+  function renderLibraryResults({ keepCards = false } = {}) {
     cancelLibraryRenderFrame();
     const results = shadow.getElementById('library-results');
     if (!results) return;
-    results.replaceChildren();
+    const grid = keepCards && results.querySelector('.grid');
+    for (const child of [...results.children]) if (child !== grid) child.remove();
 
+    const source = currentListing();
     const remote = usingPublicSearch();
     const visibility = remote ? 'all' : state.visibility;
     const refining = refiningPublicSearch();
     const items = libraryItems();
-    const loading = remote ? !publicSearch || publicSearch.loading ||
-      (refining && (publicSearch.scanning || refineTimer !== undefined)) : state.loading || (!state.loaded && !state.error);
-    const error = remote ? publicSearch?.error : state.error;
+    const scanning = refining && source && !source.error && (source.scanning || refineTimer !== undefined ||
+      (!source.refineError && source.results.size < source.pages));
+    const loading = !source || source.baseStatus === 'reading' || scanning;
+    const error = source?.error;
+    results.dataset.baseStatus = source?.baseStatus || 'idle';
     const refresh = shadow.getElementById('library-refresh');
     const refreshing = refreshingLibrary();
     refresh.setAttribute('aria-busy', String(refreshing));
@@ -2483,7 +2553,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     if (discover) {
       const keyword = state.query.trim();
       const newKeyword = keyword !== state.publicQuery;
-      discover.disabled = !keyword || (!newKeyword && Boolean(publicSearch?.loading));
+      discover.disabled = !keyword || (!newKeyword && remote && refreshing);
       discover.classList.toggle('primary', Boolean(keyword) && newKeyword);
     }
     const clear = shadow.getElementById('library-query-clear');
@@ -2501,50 +2571,74 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       }
     }
     const updateTags = libraryTagSuggestions.get(shadow.getElementById('library-tag'));
-    updateTags([...tags.values()].sort((a, b) => a.localeCompare(b, preferences.locale)));
+    updateTags([...tags.values()].sort((a, b) => a.localeCompare(b, preferences.locale)), keepCards);
     const exactTag = tags.has(state.tag);
 
     const words = libraryFilterQuery().toLowerCase().split(/\s+/).filter(Boolean);
+    const retryable = [];
+    let pending = 0;
+    let failed = 0;
     const candidates = items.filter(item => {
       if (visibility !== 'all' && item.isPublic !== (visibility === 'public')) return false;
       if (state.tag && !item.tags.some(tag => {
         const key = tagKey(tag) || tag;
         return exactTag ? key === state.tag || key.startsWith(state.tag + '/') : key.includes(state.tag);
       })) return false;
+      // Language names are searchable too. Count unresolved candidates before
+      // the keyword and language filters can exclude a still-unknown match.
+      if (enrichmentFailed(item)) {
+        failed++;
+        retryable.push(item);
+      } else if (item.enrichmentStatus !== 'complete') {
+        pending++;
+        if (item.enrichmentStatus === 'notRequested') retryable.push(item);
+      }
       if (!words.length) return true;
       const searchText = [item.title, item.filename, ...item.languages, ...item.tags.flatMap(tag => [tag, '#' + tag]), remote ? item.preview : '']
         .join(' ').toLowerCase();
       return words.every(word => searchText.includes(word) || item.languages.some(name => matchesLanguage(name, word)));
     });
     const searching = remote || words.length > 0;
-    renderLanguageFacet(searching ? candidates : items, searching);
+    const uncertain = Boolean(pending || failed || (refining && publicSearch?.refineError));
+    renderLanguageFacet(searching ? candidates : items, searching, Boolean(uncertain || loading || error), keepCards);
+    renderLanguageProgress(shadow.getElementById('language-facet-progress'), source, pending, failed, retryable);
     const matches = state.languages.length ? candidates.filter(item =>
       item.languages.some(language => state.languages.includes(language))) : candidates;
     const count = shadow.getElementById('library-count');
     const serverPaging = remote && !refining;
     const total = serverPaging ? publicSearch?.total ?? matches.length : matches.length;
-    setText(count, (remote ? !error && (!loading || refining) : state.loaded) ? t(total + ' 条', total + (total === 1 ? ' gist' : ' gists')) : '');
+    setText(count, total || (!loading && !error && !uncertain) ? t(total + ' 条', total + (total === 1 ? ' gist' : ' gists')) : '');
     state.visiblePaths = matches.map(item => item.path);
     const pageSize = 12;
     const pages = serverPaging ? publicSearch?.pages || 1 : Math.max(1, Math.ceil(matches.length / pageSize));
     if (!serverPaging) state.page = Math.min(state.page, pages);
     const currentPage = serverPaging ? publicSearch?.page || 1 : state.page;
 
-    if (error) {
-      const message = element('p', 'notice', error);
+    if (error || (refining && publicSearch?.refineError)) {
+      const failure = error || publicSearch.refineError;
+      const message = element('div', 'notice scan-error');
       message.setAttribute('role', 'alert');
-      results.append(message);
+      message.append(element('span', '', error || (() => translate('部分搜索结果加载失败。', 'Some results could not be loaded. ') + textOf(failure))));
+      message.append(button(t(...listing.resume), () => {
+        if (!remote) void loadLibrary();
+        else if (error) void startPublicSearch(source.page, { reuse: true });
+        else refinePublicResults();
+      }));
+      results.insertBefore(message, grid || null);
     }
-    if (refining && publicSearch?.refineError) {
-      const failure = publicSearch.refineError;
-      results.append(element('p', 'notice', () => translate('部分搜索结果加载失败。', 'Some results could not be loaded. ') + textOf(failure)));
+    if (pending || failed) {
+      const progress = element('div', 'language-progress');
+      progress.setAttribute('role', 'status');
+      renderLanguageProgress(progress, source, pending, failed, retryable);
+      results.insertBefore(progress, grid || null);
     }
     if (matches.length) {
-      const grid = element('div', 'grid');
       const visible = serverPaging ? matches : matches.slice((currentPage - 1) * pageSize, currentPage * pageSize);
-      for (const item of visible) grid.append(gistCard(item));
-      results.append(grid);
-    } else if (!loading && !error) {
+      const cards = grid || element('div', 'grid');
+      updateLibraryCards(cards, visible);
+      if (!grid) results.append(cards);
+    } else if (grid) grid.remove();
+    if (!matches.length && !loading && !error && !uncertain) {
       results.append(element('p', 'empty', remote || items.length ? t('没有符合条件的 Gist。', 'No matching Gists.') :
         state.scope === 'starred' ? t('还没有收藏的 Gist。', 'You haven’t starred any Gists yet.') : t('还没有 Gist。选择「创建」即可新建。', 'No Gists yet. Choose Create to add one.')));
     }
@@ -2586,7 +2680,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       results.append(pager);
     }
     if (loading) {
-      const status = refining && (publicSearch?.scanning || refineTimer !== undefined) ?
+      const status = scanning ?
         t('正在筛选 GitHub 搜索结果…', 'Filtering GitHub search results…') : remote ? t('正在搜索 GitHub Gist…', 'Searching GitHub Gist…') : t('正在读取 Gist…', 'Loading Gists…');
       const pending = element('p', 'pending', status);
       pending.setAttribute('role', 'status');
@@ -2605,6 +2699,32 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
 
   const unfoldedCards = new Set();
   const maxUnfoldedCards = 200;
+
+  // Background pages and language completions share a frame. Preserve previews,
+  // focused controls and open menus on cards that are already in the grid.
+  function updateLibraryCards(grid, items) {
+    const source = currentListing();
+    const visible = new Set(items);
+    const existing = new Map();
+    for (const card of [...grid.children]) {
+      const { item } = cardItems.get(card);
+      if (!visible.has(item)) card.remove();
+      else existing.set(item, card);
+    }
+    for (const [index, item] of items.entries()) {
+      let card = existing.get(item);
+      const previous = cardItems.get(card);
+      // A fast retry can finish between two frames with the same status.
+      if (!card) card = gistCard(item);
+      else if (previous.languages !== item.languages || previous.error !== item.enrichmentError ||
+          (previous.source !== source && enrichmentFailed(item))) {
+        card.querySelector('.card-foot').replaceWith(cardTags(item));
+      }
+      cardItems.set(card, { item, source, languages: item.languages, error: item.enrichmentError });
+      if (card.dataset.enrichmentStatus !== item.enrichmentStatus) card.dataset.enrichmentStatus = item.enrichmentStatus;
+      if (card !== grid.children[index]) grid.insertBefore(card, grid.children[index] || null);
+    }
+  }
 
   function gistCard(item) {
     const card = element('article', 'card');
@@ -2637,6 +2757,24 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     if (item.preview.trim()) preview.append(sourceBlock(item.preview, item.filename, true));
     else preview.append(element('span', 'preview preview-placeholder', t('暂无代码预览，请打开 Gist 查看', 'No preview available. Open the Gist to view it.')));
 
+    const footer = element('div', 'card-actions');
+    for (const [name, label, count, path] of [
+      ['star', t('收藏', 'Stars'), item.stars, '/stargazers'], ['fork', t('Fork', 'Forks'), item.forks, '/forks'],
+      ['comment', t('评论', 'Comments'), item.comments, '#comments'],
+    ]) {
+      const stat = withIcon(link(count, item.path + path, 'btn ghost card-stat'), name);
+      attr(stat, 'aria-label', () => label() + ' ' + count);
+      attr(stat, 'title', () => label() + ' ' + count);
+      footer.append(stat);
+    }
+    footer.append(withIcon(button(t('分享', 'Share'), event => showShare(item, event.currentTarget), 'btn ghost share-chip'), 'share'));
+    const bottom = element('div', 'card-bottom');
+    bottom.append(cardTags(item), footer);
+    card.append(header, preview, bottom);
+    return card;
+  }
+
+  function cardTags(item) {
     const tags = element('div', 'card-foot');
     tags.append(visibilityPill(item.isPublic));
     const overflow = [];
@@ -2685,21 +2823,17 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       update();
       tags.append(toggle);
     }
-    const footer = element('div', 'card-actions');
-    for (const [name, label, count, path] of [
-      ['star', t('收藏', 'Stars'), item.stars, '/stargazers'], ['fork', t('Fork', 'Forks'), item.forks, '/forks'],
-      ['comment', t('评论', 'Comments'), item.comments, '#comments'],
-    ]) {
-      const stat = withIcon(link(count, item.path + path, 'btn ghost card-stat'), name);
-      attr(stat, 'aria-label', () => label() + ' ' + count);
-      attr(stat, 'title', () => label() + ' ' + count);
-      footer.append(stat);
+    if (enrichmentFailed(item)) {
+      const source = currentListing();
+      const failure = element('span', 'language-failure');
+      const label = element('span', '', t(...listing.incomplete));
+      attr(label, 'title', item.enrichmentError);
+      const retry = button(t(...listing.retry), () => retryLanguages(source, [item]), 'btn retry-language');
+      attr(retry, 'title', item.enrichmentError);
+      failure.append(label, retry);
+      tags.append(failure);
     }
-    footer.append(withIcon(button(t('分享', 'Share'), event => showShare(item, event.currentTarget), 'btn ghost share-chip'), 'share'));
-    const bottom = element('div', 'card-bottom');
-    bottom.append(tags, footer);
-    card.append(header, preview, bottom);
-    return card;
+    return tags;
   }
 
   /* __GIST_VENDOR_LIBRARIES__ */
@@ -3116,12 +3250,16 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     clearDraft();
     clearCommentDraft();
     state.view = 'library';
-    if (!usingPublicSearch()) syncLibrary(libraryCache.get(librarySource(state.scope)));
+    if (!usingPublicSearch()) void loadLibrary({ resume: true });
     render();
-    if (usingPublicSearch()) {
-      if (publicSearch?.query !== state.publicQuery || publicSearch.sort !== state.publicSort) void startPublicSearch();
-      else void refinePublicResults();
-    } else if ((!state.loaded && !state.loading) || state.error) void loadLibrary();
+    if (!usingPublicSearch()) return;
+    if (publicSearch?.query !== state.publicQuery || publicSearch.sort !== state.publicSort) void startPublicSearch();
+    else if (publicSearch.baseStatus === 'failed') void startPublicSearch(publicSearch.page, { reuse: true });
+    else {
+      enrichListingItems(publicSearch, libraryItems(), { resume: true });
+      refinePublicResults();
+      renderLoadedLibrary();
+    }
   }
 
   function nativePageFiles(doc, lineLimit = Infinity) {
@@ -3531,7 +3669,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       return;
     }
 
-    const sequence = state.visiblePaths || state.items.map(row => row.path);
+    const sequence = state.visiblePaths || libraryItems().map(row => row.path);
     const place = sequence.indexOf(item.path);
     if (place >= 0 && sequence.length > 1) {
       const adjacent = element('div', 'actions');
@@ -4186,7 +4324,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       state.detail = null;
       clearCommentDraft();
     }
-    const activeTag = !fromNative && state.tag && state.items.flatMap(item => item.tags).find(tag => tagKey(tag) === state.tag);
+    const activeTag = !fromNative && state.tag && libraryItems().flatMap(item => item.tags).find(tag => tagKey(tag) === state.tag);
     beginDraft({
       path: '', title: '', tags: activeTag ? [activeTag] : [],
       tagInput: '', isPublic: true,

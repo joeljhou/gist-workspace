@@ -18,5 +18,20 @@
       hide: 'Hide Gist floating orb', show: 'Show Gist floating orb', selection: 'Create Gist from selection', create: 'Create Gist',
     },
   };
-  globalThis.gistWorkspaceLocale = { resolve, menus };
+  const listing = {
+    incomplete: ['语言未完整', 'Incomplete languages'],
+    missingFiles: ['GitHub 未返回完整的文件列表。', 'GitHub did not return the full file list.'],
+    repeatedPage: ['GitHub 返回了重复的分页链接，列表尚未读取完整。', 'GitHub returned a repeated page link. Some Gists may be missing.'],
+    retry: ['重试', 'Retry'],
+    retryAll: ['重试失败项', 'Retry failed'],
+    load: ['补全语言', 'Load languages'],
+    resume: ['继续加载', 'Resume loading'],
+    progress(pending, failed) {
+      return [
+        '语言 · ' + [pending && `待补全 ${pending} 条`, failed && `失败 ${failed} 条`].filter(Boolean).join('，'),
+        'Languages · ' + [pending && `${pending} pending`, failed && `${failed} failed`].filter(Boolean).join(', '),
+      ];
+    },
+  };
+  globalThis.gistWorkspaceLocale = { resolve, menus, listing };
 })();
