@@ -53,15 +53,16 @@
       let createId;
       let toggleId;
       let launcherId;
+      let launcherVisible;
       const toggle = workspace ? () => workspace.toggle() : () => open('library');
       function updateWorkspaceMenu() {
         if (toggleId !== undefined) GM_unregisterMenuCommand(toggleId);
         toggleId = GM_registerMenuCommand(workspace?.isOpen() ? text.close : text.open, toggle);
       }
       function updateLauncherMenu() {
+        if (launcherVisible === undefined) return;
         if (launcherId !== undefined) GM_unregisterMenuCommand(launcherId);
-        const visible = GM_getValue('launcherVisible', true);
-        launcherId = GM_registerMenuCommand(visible ? text.hide : text.show,
+        launcherId = GM_registerMenuCommand(launcherVisible ? text.hide : text.show,
           () => GM_setValue('launcherVisible', !GM_getValue('launcherVisible', true)));
       }
       function create() {
@@ -78,9 +79,12 @@
         updateLauncherMenu();
       }
       GM_addValueChangeListener('locale', updateMenus);
-      GM_addValueChangeListener('launcherVisible', updateLauncherMenu);
       this.notifyWorkspaceState = updateWorkspaceMenu;
       updateMenus();
+      this.preferences.watchLauncherVisible(visible => {
+        launcherVisible = visible;
+        updateLauncherMenu();
+      });
     },
   };
 })();

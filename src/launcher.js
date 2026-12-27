@@ -309,7 +309,7 @@
       visibilityLabel.textContent = zh ? '显示悬浮球' : 'Show floating orb';
       visibility.setAttribute('aria-label', visibilityLabel.textContent);
     });
-    watchSetting('launcherVisible', true, next => {
+    preferences.watchLauncherVisible(next => {
       visible = next !== false;
       visibility.setAttribute('aria-checked', String(visible));
     });
@@ -590,7 +590,7 @@
       settings.setAttribute('aria-label', zh ? '控制面板' : 'Control panel');
       if (!panel.hidden) place();
     });
-    watchSetting('launcherVisible', true, setVisible);
+    preferences.watchLauncherVisible(setVisible);
     watchSetting('launcherPosition', null, value => {
       position = value;
       if (!press) place();

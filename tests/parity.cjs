@@ -11,6 +11,9 @@ const checkListing = require('./listing.cjs');
 const checkReviewFixes = require('./review-fixes.cjs');
 const checkDetailPerf = require('./detail-perf.cjs');
 const checkPhase2Rest = require('./phase2-rest.cjs');
+const checkPhase3Startup = require('./phase3-startup.cjs');
+const checkPhase3Editor = require('./phase3-editor.cjs');
+const checkPhase3Comments = require('./phase3-comments.cjs');
 const samples = require('./language-samples.json');
 
 const origin = 'https://gist.github.com';
@@ -307,6 +310,7 @@ async function run(mode) {
     const overflows = node => node.evaluate(box => box.scrollWidth > box.clientWidth);
     assert.equal(await wrap.getAttribute('aria-pressed'), 'true');
     assert.equal(await overflows(editor), false);
+    await wrappedLines.nth(2).waitFor({ state: 'attached' });
     assert.deepEqual(await wrappedLines.evaluateAll(rows => rows.map(row => row.dataset.number)), ['1', '2', '3']);
     assert.equal(await page.locator('.editor-footer span').last().textContent(), '3 行');
     const wideHeight = await lineHeight(wrappedLines.first());
@@ -341,6 +345,7 @@ async function run(mode) {
     await wrap.click();
     assert.equal(await wrap.getAttribute('aria-pressed'), 'false');
     assert.equal(await overflows(editor), true);
+    await page.locator('.edit-gutter').filter({ hasText: '3' }).waitFor({ state: 'attached' });
     assert.equal(await page.locator('.edit-gutter').textContent(), '1\n2\n3');
     assert.equal(await editor.inputValue(), shellSource);
     await page.setViewportSize({ width: 1280, height: 800 });
@@ -579,6 +584,9 @@ async function run(mode) {
     await checkReviewFixes(browser);
     await checkDetailPerf(browser);
     await checkPhase2Rest(browser);
+    await checkPhase3Startup(browser, null, mode);
+    await checkPhase3Editor(browser);
+    await checkPhase3Comments(browser);
 
     const external = await browser.newPage();
     await external.goto('https://other.test/');

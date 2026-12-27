@@ -58,8 +58,6 @@
   const login = document.querySelector('meta[name="user-login"]')?.content?.trim();
   const profilePath = '/' + login;
   const starredPath = profilePath + '/starred';
-  const avatarUrl = [...document.querySelectorAll('img.avatar')].find(img => img.alt === '@' + login)?.src ||
-    'https://github.com/' + encodeURIComponent(login || '') + '.png?size=80';
   const descriptionField = 'gist[description]';
   const contentsPrefix = 'gist[contents][]';
   const legacyOpenParam = 'gist-workspace';
@@ -787,7 +785,12 @@
   const tabOverflowWatchers = new WeakMap();
   const activeTabOverflowDisposers = new Set();
   const wordWrapSetting = 'wordWrap';
-  let editorResizeObserver;
+  let disposeEditor;
+  let commentMountFrame;
+  let commentMountGeneration = 0;
+  let mountCommentAnchor;
+  let commentScrollTop;
+  let detailHash = '';
   let syncWordWrap;
   let wordWrapChanged = false;
   let publicSearch;
@@ -810,11 +813,13 @@
     }
   }
 
-  function disposeEditorObserver() {
-    editorResizeObserver?.disconnect();
-    editorResizeObserver = undefined;
-    clearTimeout(editorHighlightTimer);
-    editorHighlightTimer = undefined;
+  function cancelCommentMount() {
+    commentMountGeneration++;
+    mountCommentAnchor = undefined;
+    if (commentMountFrame !== undefined) {
+      cancelAnimationFrame(commentMountFrame);
+      commentMountFrame = undefined;
+    }
   }
 
   function disposeTabOverflowWatchers() {
@@ -1662,78 +1667,125 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
   }
 
   const compactLayout = matchMedia('(max-width: 550px)');
-  const style = new CSSStyleSheet();
-  style.replaceSync(styles);
-  shadow.adoptedStyleSheets = [style];
   const workspaceLauncher = globalThis.gistWorkspaceLauncher.mount(shadow, {
     open: toggleWorkspace,
     create: () => openWorkspace('create'),
   });
   workspaceLauncher.setOpen(false);
-  const dialog = element('dialog');
-  attr(dialog, 'aria-label', workspaceName);
-  const topWrap = element('div', 'top-wrap');
-  const top = element('header', 'shell top');
-  const brand = login ? button('', () => setScope('language'), 'identity') : element('div', 'identity');
-  if (login) {
-    attr(brand, 'aria-label', t('Gist 工作台，返回代码库', 'Gist Workspace, back to library'));
-    attr(brand, 'title', t('返回代码库', 'Back to library'));
-  }
-  brand.append(workspaceIcon(), element('span', 'brand', workspaceName));
-  const nav = element('nav', 'nav');
-  attr(nav, 'aria-label', t('工作台导航', 'Workspace navigation'));
-  const topActions = element('div', 'actions');
-  const preferencesMenu = element('details', 'preferences-menu');
-  const preferencesTrigger = element('summary', 'btn ghost icon disclosure');
-  const preferencesLabel = t('控制面板', 'Control panel');
-  attr(preferencesTrigger, 'aria-label', preferencesLabel);
-  attr(preferencesTrigger, 'title', preferencesLabel);
-  preferencesTrigger.append(icon('settings'));
-  const preferencePanel = globalThis.gistWorkspaceLauncher.controlPanel({
-    onDismiss: () => {
-      preferencesMenu.open = false;
-      preferencesTrigger.focus({ preventScroll: true });
-    },
-  });
-  preferencesMenu.append(preferencesTrigger, preferencePanel);
-  dismissibleDisclosure(preferencesMenu);
-  preferencesMenu.addEventListener('focusout', event => {
-    if (event.relatedTarget && !preferencesMenu.contains(event.relatedTarget)) preferencesMenu.open = false;
-  });
-  topActions.append(preferencesMenu);
-  top.append(brand, nav, topActions);
-  topWrap.append(top);
-  const main = element('main', 'shell content');
-  const workspaceClose = iconButton('close', () => menus[preferences.locale].close, closeWorkspace, 'btn ghost icon workspace-close');
-  topActions.append(workspaceClose);
-  const toast = element('div', 'toast');
-  toast.hidden = true;
-  toast.setAttribute('role', 'status');
-  dialog.append(topWrap, main, toast);
-  shadow.append(dialog);
 
-  let lastLocale;
-  preferences.subscribe(() => {
-    dialog.dataset.theme = preferences.scheme;
-    if (lastLocale === preferences.locale) return;
-    lastLocale = preferences.locale;
-    dialog.lang = lastLocale;
-    for (const node of shadow.querySelectorAll('[data-localized]')) {
-      bindings.get(node)?.forEach(update => update());
+  let avatarUrl;
+  let dialog;
+  let top;
+  let brand;
+  let nav;
+  let topActions;
+  let preferencesMenu;
+  let preferencePanel;
+  let main;
+  let toast;
+
+  function ensureWorkspace() {
+    if (dialog) return;
+    initializeFileFormats();
+    ({ highlighter, markdownParser } = loadVendorLibraries());
+    avatarUrl = [...document.querySelectorAll('img.avatar')].find(img => img.alt === '@' + login)?.src ||
+      'https://github.com/' + encodeURIComponent(login || '') + '.png?size=80';
+    const style = new CSSStyleSheet();
+    style.replaceSync(styles);
+    shadow.adoptedStyleSheets = [style, ...shadow.adoptedStyleSheets];
+    dialog = element('dialog');
+    attr(dialog, 'aria-label', workspaceName);
+    const topWrap = element('div', 'top-wrap');
+    top = element('header', 'shell top');
+    brand = login ? button('', () => setScope('language'), 'identity') : element('div', 'identity');
+    if (login) {
+      attr(brand, 'aria-label', t('Gist 工作台，返回代码库', 'Gist Workspace, back to library'));
+      attr(brand, 'title', t('返回代码库', 'Back to library'));
     }
-    if (state.open) document.title = workspaceName();
-  });
+    brand.append(workspaceIcon(), element('span', 'brand', workspaceName));
+    nav = element('nav', 'nav');
+    attr(nav, 'aria-label', t('工作台导航', 'Workspace navigation'));
+    topActions = element('div', 'actions');
+    preferencesMenu = element('details', 'preferences-menu');
+    const preferencesTrigger = element('summary', 'btn ghost icon disclosure');
+    const preferencesLabel = t('控制面板', 'Control panel');
+    attr(preferencesTrigger, 'aria-label', preferencesLabel);
+    attr(preferencesTrigger, 'title', preferencesLabel);
+    preferencesTrigger.append(icon('settings'));
+    preferencePanel = globalThis.gistWorkspaceLauncher.controlPanel({
+      onDismiss: () => {
+        preferencesMenu.open = false;
+        preferencesTrigger.focus({ preventScroll: true });
+      },
+    });
+    preferencesMenu.append(preferencesTrigger, preferencePanel);
+    dismissibleDisclosure(preferencesMenu);
+    preferencesMenu.addEventListener('focusout', event => {
+      if (event.relatedTarget && !preferencesMenu.contains(event.relatedTarget)) preferencesMenu.open = false;
+    });
+    topActions.append(preferencesMenu);
+    top.append(brand, nav, topActions);
+    topWrap.append(top);
+    main = element('main', 'shell content');
+    main.addEventListener('click', followCommentLink);
+    window.addEventListener('hashchange', followCommentHash);
+    const workspaceClose = iconButton('close', () => menus[preferences.locale].close, closeWorkspace, 'btn ghost icon workspace-close');
+    topActions.append(workspaceClose);
+    toast = element('div', 'toast');
+    toast.hidden = true;
+    toast.setAttribute('role', 'status');
+    dialog.append(topWrap, main, toast);
+    shadow.append(dialog);
+    let lastLocale;
+    preferences.subscribe(() => {
+      dialog.dataset.theme = preferences.scheme;
+      if (lastLocale === preferences.locale) return;
+      lastLocale = preferences.locale;
+      dialog.lang = lastLocale;
+      for (const node of shadow.querySelectorAll('[data-localized]')) {
+        bindings.get(node)?.forEach(update => update());
+      }
+      if (state.open) document.title = workspaceName();
+    });
+    dialog.addEventListener('cancel', event => {
+      if (event.target !== dialog) return;
+      event.preventDefault();
+      closeWorkspace();
+    });
+    dialog.addEventListener('click', event => {
+      const path = event.composedPath();
+      for (const menu of dialog.querySelectorAll('.pop-disclosure[open]')) {
+        if (!path.includes(menu)) menu.open = false;
+      }
+      const language = main.querySelector('.language-panel');
+      if (compactLayout.matches && language && !path.includes(language)) {
+        language.querySelector('.language-panel-toggle').setAttribute('aria-expanded', 'false');
+      }
+    });
+    compactLayout.addEventListener('change', () => {
+      if (!state.open) return;
+      placeLibraryLanguage();
+      const query = shadow.getElementById('library-query');
+      if (query) updateQueryPlaceholder(query);
+    });
+    window.addEventListener('beforeunload', event => {
+      if (!isDirty() && !state.saving) return;
+      event.preventDefault();
+      event.returnValue = '';
+    });
+    platform.watchSetting(wordWrapSetting, value => setWordWrap(value !== false));
+    void Promise.resolve(platform.readSetting(wordWrapSetting, true)).then(value => {
+      if (!wordWrapChanged) setWordWrap(value !== false);
+    }).catch(() => {});
+  }
 
   let toastTimeout;
-  let editorHighlightTimer;
   let confirmation;
   let sessionWrites = new AbortController();
   function disposeTransientTimers() {
     clearTimeout(toastTimeout);
     toastTimeout = undefined;
-    clearTimeout(editorHighlightTimer);
-    editorHighlightTimer = undefined;
-    toast.hidden = true;
+    if (toast) toast.hidden = true;
   }
   function inform(message, href) {
     if (reads.frozen || !state.open) return;
@@ -1849,13 +1901,6 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     if (panel.parentElement !== destination) destination.prepend(panel);
   }
 
-  compactLayout.addEventListener('change', () => {
-    if (!state.open) return;
-    placeLibraryLanguage();
-    const query = shadow.getElementById('library-query');
-    if (query) updateQueryPlaceholder(query);
-  });
-
   function showWorkspaceTabIdentity() {
     const head = document.head;
     const icon = element('link');
@@ -1914,6 +1959,9 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
 
   let detailController;
   function cancelDetail() {
+    cancelCommentMount();
+    detailHash = '';
+    commentScrollTop = undefined;
     state.detailRequest++;
     detailController?.abort(new DOMException('Superseded', 'AbortError'));
     detailController = undefined;
@@ -1928,7 +1976,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     sessionWrites = new AbortController();
     clearTimeout(reads.wake);
     disposeTransientTimers();
-    disposeEditorObserver();
+    disposeEditor?.();
     cancelDetail();
     invalidateLibrary();
     openedLanguages.clear();
@@ -1946,6 +1994,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       view: 'library', detail: null, visiblePaths: [], tag: '', query: '', publicQuery: '',
       languages: [], saveError: '', saving: false, libraryScroll: 0,
     });
+    if (!dialog) return;
     for (const popup of dialog.querySelectorAll('dialog')) {
       popup.close();
       popup.remove();
@@ -1978,9 +2027,11 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
 
   function openWorkspace(destination = 'current', content = '') {
     if (state.open) {
-      if (destination === 'create' && login) leaveDraft(() => newGist(false, content));
+      if (!reads.frozen && destination === 'create' && login) leaveDraft(() => newGist(false, content));
       return;
     }
+    ensureWorkspace();
+    if (viewerMismatch(hostLogin())) freezeWorkspace();
     state.open = true;
     rememberWorkspaceEntry(destination);
     if (!document.head.querySelector('meta[name="viewport" i]')) {
@@ -1995,8 +2046,10 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     workspaceLauncher.place();
     restoreTabIdentity = showWorkspaceTabIdentity();
     openingHostReuse = hostReuseAvailable;
-    if (reads.frozen) render();
-    else if (login && destination === 'library') setScope('language');
+    if (reads.frozen) {
+      brand.disabled = true;
+      render();
+    } else if (login && destination === 'library') setScope('language');
     else if (login && destination === 'create') newGist(true, content);
     else openCurrentPage();
     openingHostReuse = false;
@@ -2100,7 +2153,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     const nativePath = login && !reads.frozen ? nativeWorkspacePath() : location.pathname;
     const samePage = reads.frozen || !login || isSameNativePage(nativePath);
     if (state.view === 'library') state.libraryScroll = dialog.scrollTop;
-    disposeEditorObserver();
+    disposeEditor?.();
     disposeTabOverflowWatchers();
     disposeTransientTimers();
     cancelLibraryRenderFrame();
@@ -2135,29 +2188,6 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     if (!samePage) location.assign(nativePath);
     else workspaceLauncher.focus();
   }
-
-  dialog.addEventListener('cancel', event => {
-    if (event.target !== dialog) return;
-    event.preventDefault();
-    closeWorkspace();
-  });
-
-  dialog.addEventListener('click', event => {
-    const path = event.composedPath();
-    for (const menu of dialog.querySelectorAll('.pop-disclosure[open]')) {
-      if (!path.includes(menu)) menu.open = false;
-    }
-    const language = main.querySelector('.language-panel');
-    if (compactLayout.matches && language && !path.includes(language)) {
-      language.querySelector('.language-panel-toggle').setAttribute('aria-expanded', 'false');
-    }
-  });
-
-  window.addEventListener('beforeunload', event => {
-    if (!isDirty() && !state.saving) return;
-    event.preventDefault();
-    event.returnValue = '';
-  });
 
   platform.connectWorkspace({ toggle: toggleWorkspace, create: () => openWorkspace('create'), isOpen: () => state.open });
 
@@ -2830,8 +2860,11 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
 
   function render() {
     const detailScroll = dialog.scrollTop;
+    cancelCommentMount();
+    if (state.view !== 'detail' || (commentScrollTop !== undefined && commentScrollTop !== detailScroll)) detailHash = '';
+    commentScrollTop = undefined;
     if (!reads.frozen) renderTop();
-    disposeEditorObserver();
+    disposeEditor?.();
     disposeTabOverflowWatchers();
     cancelLibraryRenderFrame();
     detachCommentDraft();
@@ -2859,6 +2892,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     if (state.view === 'edit') renderEditor();
     dialog.scrollTop = keepScroll ? detailScroll : 0;
     state.preserveDetailScroll = false;
+    if (detailHash && state.detail?.displayReady) scrollToComment(detailHash);
   }
 
 
@@ -3726,8 +3760,6 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     return tags;
   }
 
-  /* __GIST_VENDOR_LIBRARIES__ */
-
   const additionalLanguagesByExtension = {
     svg: ['markup', 'SVG'], properties: ['properties', 'Properties'],
     diff: ['diff', 'Diff'], toml: ['toml', 'TOML'],
@@ -3745,80 +3777,88 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     JSX: 'jsx', Dockerfile: 'docker',
   };
 
-  // Order and display names follow the language list on CodeCopy's search page.
-  const fileFormats = [
-    ['Plain Text', 'txt', 'text'],
-    ['Java', 'java'],
-    ['JavaScript', 'js', 'mjs cjs'],
-    ['Python', 'py', 'pyw pyi'],
-    ['C', 'c', 'h'],
-    ['C++', 'cpp', 'cc cxx c++ hpp hh hxx'],
-    ['C#', 'cs'],
-    ['SQL', 'sql'],
-    ['HTML', 'html', 'htm'],
-    ['Go', 'go'],
-    ['TypeScript', 'ts', 'mts cts'],
-    ['Vue', 'vue'],
-    ['JSON', 'json', 'jsonc'],
-    ['Php', 'php', 'phtml'],
-    ['Markdown', 'md', 'mdx markdown'],
-    ['Prompt', 'prompt'],
-    ['XML', 'xml', 'xsd xsl xslt'],
-    ['Shell', 'sh', 'zsh fish ksh'],
-    ['CSS', 'css'],
-    ['YAML', 'yaml', 'yml'],
-    ['Kotlin', 'kt', 'kts'],
-    ['Verilog', 'v', 'vh'],
-    ['Bash', 'bash'],
-    ['MySQL', 'sql', 'mysql', { sharedExtension: true }],
-    ['Bat', 'bat', 'cmd'],
-    ['Nginx', '', 'nginx nginxconf vhost', {
-      filename: 'nginx.conf', filenamePattern: /^(?:nginx(?:\.[^.]+)?|.+\.nginx)\.conf$/i,
-    }],
-    ['MATLAB', 'm', 'matlab', { sharedExtension: true }],
-    ['Lua', 'lua'],
-    ['Rust', 'rs'],
-    ['PowerShell', 'ps1', 'psm1 psd1'],
-    ['TSX', 'tsx'],
-    ['Git', '', 'gitignore gitattributes gitconfig', {
-      filename: '.gitignore', filenamePattern: /^\.(?:gitignore|gitattributes|gitconfig)(?:\.\d+)?$/i,
-    }],
-    ['SystemVerilog', 'sv', 'svh'],
-    ['Scala', 'scala', 'sc'],
-    ['LaTeX', 'tex', 'latex sty cls'],
-    ['Glsl', 'glsl', 'vert frag geom'],
-    ['Dart', 'dart'],
-    ['VB.net', 'vb', 'vbnet'],
-    ['R', 'r', 'rmd'],
-    ['Protobuf', 'proto'],
-    ['Groovy', 'groovy', 'gradle gvy'],
-    ['ABAP', 'abap'],
-    ['Http', 'http', 'rest'],
-    ['Fortran', 'f90', 'f for f77 f95 f03 f08'],
-    ['Swift', 'swift'],
-    ['Ruby', 'rb', 'rake'],
-    ['Perl', 'pl', 'pm'],
-    ['Objective-C', 'm'],
-    ['Less', 'less'],
-    ['Julia', 'jl'],
-    ['JSX', 'jsx'],
-    ['Dockerfile', '', 'dockerfile containerfile', {
-      filename: 'Dockerfile', filenamePattern: /^(?:dockerfile|containerfile)(?:\.[^.]+)*$/i,
-    }],
-  ].map(([name, extension, aliases = '', options = {}]) => ({
-    name, extension, extensions: [extension, ...aliases.split(' ')].filter(Boolean), ...options,
-  }));
-  const formatsByName = new Map(fileFormats.map(format => [format.name, format]));
-  const namedFormats = fileFormats.filter(format => format.filenamePattern);
-  const formatsByExtension = new Map();
-  for (const format of fileFormats) {
-    for (const extension of format.extensions) {
-      if (!formatsByExtension.has(extension)) formatsByExtension.set(extension, format);
+  let fileFormats;
+  let formatsByName;
+  let namedFormats;
+  let formatsByExtension;
+
+  function initializeFileFormats() {
+    // Order and display names follow the language list on CodeCopy's search page.
+    fileFormats = [
+      ['Plain Text', 'txt', 'text'],
+      ['Java', 'java'],
+      ['JavaScript', 'js', 'mjs cjs'],
+      ['Python', 'py', 'pyw pyi'],
+      ['C', 'c', 'h'],
+      ['C++', 'cpp', 'cc cxx c++ hpp hh hxx'],
+      ['C#', 'cs'],
+      ['SQL', 'sql'],
+      ['HTML', 'html', 'htm'],
+      ['Go', 'go'],
+      ['TypeScript', 'ts', 'mts cts'],
+      ['Vue', 'vue'],
+      ['JSON', 'json', 'jsonc'],
+      ['Php', 'php', 'phtml'],
+      ['Markdown', 'md', 'mdx markdown'],
+      ['Prompt', 'prompt'],
+      ['XML', 'xml', 'xsd xsl xslt'],
+      ['Shell', 'sh', 'zsh fish ksh'],
+      ['CSS', 'css'],
+      ['YAML', 'yaml', 'yml'],
+      ['Kotlin', 'kt', 'kts'],
+      ['Verilog', 'v', 'vh'],
+      ['Bash', 'bash'],
+      ['MySQL', 'sql', 'mysql', { sharedExtension: true }],
+      ['Bat', 'bat', 'cmd'],
+      ['Nginx', '', 'nginx nginxconf vhost', {
+        filename: 'nginx.conf', filenamePattern: /^(?:nginx(?:\.[^.]+)?|.+\.nginx)\.conf$/i,
+      }],
+      ['MATLAB', 'm', 'matlab', { sharedExtension: true }],
+      ['Lua', 'lua'],
+      ['Rust', 'rs'],
+      ['PowerShell', 'ps1', 'psm1 psd1'],
+      ['TSX', 'tsx'],
+      ['Git', '', 'gitignore gitattributes gitconfig', {
+        filename: '.gitignore', filenamePattern: /^\.(?:gitignore|gitattributes|gitconfig)(?:\.\d+)?$/i,
+      }],
+      ['SystemVerilog', 'sv', 'svh'],
+      ['Scala', 'scala', 'sc'],
+      ['LaTeX', 'tex', 'latex sty cls'],
+      ['Glsl', 'glsl', 'vert frag geom'],
+      ['Dart', 'dart'],
+      ['VB.net', 'vb', 'vbnet'],
+      ['R', 'r', 'rmd'],
+      ['Protobuf', 'proto'],
+      ['Groovy', 'groovy', 'gradle gvy'],
+      ['ABAP', 'abap'],
+      ['Http', 'http', 'rest'],
+      ['Fortran', 'f90', 'f for f77 f95 f03 f08'],
+      ['Swift', 'swift'],
+      ['Ruby', 'rb', 'rake'],
+      ['Perl', 'pl', 'pm'],
+      ['Objective-C', 'm'],
+      ['Less', 'less'],
+      ['Julia', 'jl'],
+      ['JSX', 'jsx'],
+      ['Dockerfile', '', 'dockerfile containerfile', {
+        filename: 'Dockerfile', filenamePattern: /^(?:dockerfile|containerfile)(?:\.[^.]+)*$/i,
+      }],
+    ].map(([name, extension, aliases = '', options = {}]) => ({
+      name, extension, extensions: [extension, ...aliases.split(' ')].filter(Boolean), ...options,
+    }));
+    formatsByName = new Map(fileFormats.map(format => [format.name, format]));
+    namedFormats = fileFormats.filter(format => format.filenamePattern);
+    formatsByExtension = new Map();
+    for (const format of fileFormats) {
+      for (const extension of format.extensions) {
+        if (!formatsByExtension.has(extension)) formatsByExtension.set(extension, format);
+      }
+    }
+    for (const format of fileFormats) {
+      if (format.extension && !format.sharedExtension) formatsByExtension.set(format.extension, format);
     }
   }
-  for (const format of fileFormats) {
-    if (format.extension && !format.sharedExtension) formatsByExtension.set(format.extension, format);
-  }
+
   const languageSampleLimit = 8192;
   const draftFileFormats = new WeakMap();
 
@@ -3908,44 +3948,51 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
   const sourceLineLimit = 4096;
   const vueBlockStart = /^<(script|style)\b(?:[^>"']|"[^"]*"|'[^']*')*>/i;
   const vueBlockEnd = /<\/(?:script|style)\s*>$/i;
-  const vueQuotedExpression = /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`/;
-  const vueExpressionPart = '(?:[^{}"\'`]|' + vueQuotedExpression.source + ')';
-  let vueNestedExpression = vueExpressionPart;
-  for (let depth = 0; depth < 3; depth++) {
-    vueNestedExpression = '(?:' + vueExpressionPart + '|\\{' + vueNestedExpression + '*\\})';
-  }
-  highlighter.languages.vue = highlighter.languages.extend('markup', {});
-  highlighter.languages.vue.tag.inside['special-attr'].unshift({
-    pattern: /(^|["'\s])(?:v-[\w.:-]+|[:@#][\w.:-]+)\s*=\s*(?:"[^"]*"|'[^']*')/,
-    lookbehind: true,
-    inside: {
-      'attr-name': /^[^\s=]+/,
-      'attr-value': {
-        pattern: /=[\s\S]+/,
-        inside: {
-          expression: {
-            pattern: /(^=\s*["'])[\s\S]+(?=["']$)/,
-            lookbehind: true,
-            inside: highlighter.languages.javascript,
+  let highlighter;
+  let markdownParser;
+
+  function loadVendorLibraries() {
+    /* __GIST_VENDOR_LIBRARIES__ */
+    const vueQuotedExpression = /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`/;
+    const vueExpressionPart = '(?:[^{}"\'`]|' + vueQuotedExpression.source + ')';
+    let vueNestedExpression = vueExpressionPart;
+    for (let depth = 0; depth < 3; depth++) {
+      vueNestedExpression = '(?:' + vueExpressionPart + '|\\{' + vueNestedExpression + '*\\})';
+    }
+    highlighter.languages.vue = highlighter.languages.extend('markup', {});
+    highlighter.languages.vue.tag.inside['special-attr'].unshift({
+      pattern: /(^|["'\s])(?:v-[\w.:-]+|[:@#][\w.:-]+)\s*=\s*(?:"[^"]*"|'[^']*')/,
+      lookbehind: true,
+      inside: {
+        'attr-name': /^[^\s=]+/,
+        'attr-value': {
+          pattern: /=[\s\S]+/,
+          inside: {
+            expression: {
+              pattern: /(^=\s*["'])[\s\S]+(?=["']$)/,
+              lookbehind: true,
+              inside: highlighter.languages.javascript,
+            },
+            punctuation: /(^=\s*)|["']$/,
           },
-          punctuation: /(^=\s*)|["']$/,
         },
       },
-    },
-  });
-  highlighter.languages.insertBefore('vue', 'script', {
-    'vue-block': {
-      pattern: /<(script|style)\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/\1\s*>/i,
-      greedy: true,
-    },
-    'vue-expression': {
-      pattern: new RegExp('\\{\\{' + vueNestedExpression + '*\\}\\}'),
-      inside: {
-        expression: { pattern: /(^\{\{)[\s\S]+(?=\}\}$)/, lookbehind: true, inside: highlighter.languages.javascript },
-        punctuation: /\{\{|\}\}/,
+    });
+    highlighter.languages.insertBefore('vue', 'script', {
+      'vue-block': {
+        pattern: /<(script|style)\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/\1\s*>/i,
+        greedy: true,
       },
-    },
-  });
+      'vue-expression': {
+        pattern: new RegExp('\\{\\{' + vueNestedExpression + '*\\}\\}'),
+        inside: {
+          expression: { pattern: /(^\{\{)[\s\S]+(?=\}\}$)/, lookbehind: true, inside: highlighter.languages.javascript },
+          punctuation: /\{\{|\}\}/,
+        },
+      },
+    });
+    return { highlighter, markdownParser };
+  }
 
   function hasGrammar(grammar) {
     return Object.hasOwn(highlighter.languages, grammar) &&
@@ -4593,6 +4640,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     pausePublicRefine();
     rememberDetail(state.detail);
     cancelDetail();
+    if (/^#(?:comments|gistcomment-\d+)$/.test(hash)) detailHash = hash;
     const requestId = state.detailRequest;
     const controller = detailController = new AbortController();
     const { signal } = controller;
@@ -4821,7 +4869,6 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       return;
     }
     if (!renderedOnce) paintDetail({ preserve: Boolean(cached) });
-    if (/^#(?:comments|gistcomment-\d+)$/.test(hash)) shadow.getElementById('gist-comments')?.scrollIntoView();
     return state.detail;
   }
 
@@ -5334,7 +5381,8 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
         }
         if (child.tagName === 'A') {
           try {
-            const url = new URL(child.getAttribute('href'), location.origin);
+            const href = child.getAttribute('href');
+            const url = new URL(/^#gistcomment-\d+$/.test(href) && state.detail ? state.detail.path + href : href, location.origin);
             if (['https:', 'http:'].includes(url.protocol)) {
               node.href = url.href;
               node.target = '_blank';
@@ -5528,6 +5576,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       state.detail.comments = comments;
       rememberDetail(state.detail);
       if (state.view !== 'detail') return;
+      detailHash = '';
       render();
       inform(t('评论已发表', 'Comment posted'));
       shadow.getElementById('gist-comments')?.scrollIntoView();
@@ -5634,6 +5683,43 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     return form;
   }
 
+  function scrollToComment(hash, fallback = true) {
+    const id = hash.slice(1);
+    const article = id === 'comments' ? null : shadow.getElementById(id) || mountCommentAnchor?.(id);
+    const target = article || (fallback && shadow.getElementById('gist-comments'));
+    if (!target) return false;
+    detailHash = article ? hash : '#comments';
+    target.scrollIntoView();
+    commentScrollTop = dialog.scrollTop;
+    return true;
+  }
+
+  function followCommentHash() {
+    if (!state.open || state.view !== 'detail' || !isSameNativePage(state.detail.path)) return;
+    detailHash = /^#(?:comments|gistcomment-\d+)$/.test(location.hash) ? location.hash : '';
+    commentScrollTop = undefined;
+    if (detailHash && state.detail.displayReady) scrollToComment(detailHash);
+  }
+
+  function followCommentLink(event) {
+    if (event.defaultPrevented || event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey ||
+        state.view !== 'detail') return;
+    const a = event.target.closest('.rendered-md a[href]');
+    if (a?.origin === location.origin && normalizedPathname(a.pathname) === normalizedPathname(state.detail.path) &&
+        /^#gistcomment-\d+$/.test(a.hash) && scrollToComment(a.hash, false)) event.preventDefault();
+  }
+
+  function commentArticle(path, comment) {
+    const article = element('article', 'comment');
+    if (/^gistcomment-\d+$/.test(comment.anchor)) article.id = comment.anchor;
+    const user = element('div', 'inline');
+    user.append(avatar(comment.avatar, comment.author || ''), element('strong', '', comment.author || t('GitHub 用户', 'GitHub user')));
+    if (comment.date) user.append(element('time', 'heading-meta', () => formatDateTime(comment.date)));
+    if (comment.anchor) user.append(link('↗', path + '#' + comment.anchor, 'btn ghost'));
+    article.append(user, trustedMarkup(comment.body, true));
+    return article;
+  }
+
   function renderComments(item) {
     const canComment = item.viewerLogin && item.actions.comment;
     if (!canComment && !item.comments.length) return null;
@@ -5645,16 +5731,66 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     heading.append(title, link(t('GitHub 评论 ↗', 'GitHub comments ↗'), item.path + '#comments', 'btn ghost'));
     section.append(heading);
 
-    for (const comment of item.comments) {
-      const article = element('article', 'comment');
-      const user = element('div', 'inline');
-      user.append(avatar(comment.avatar, comment.author || ''), element('strong', '', comment.author || t('GitHub 用户', 'GitHub user')));
-      if (comment.date) user.append(element('time', 'heading-meta', () => formatDateTime(comment.date)));
-      if (comment.anchor) user.append(link('↗', item.path + '#' + comment.anchor, 'btn ghost'));
-      article.append(user, trustedMarkup(comment.body, true));
-      section.append(article);
+    const { path, comments } = item;
+    const generation = commentMountGeneration;
+    const batchSize = 12;
+    const budgetMs = 6;
+    const firstDeadline = performance.now() + budgetMs;
+    let cursor = 0;
+    while (cursor < comments.length && cursor < batchSize) {
+      section.append(commentArticle(path, comments[cursor++]));
+      if (performance.now() >= firstDeadline) break;
     }
-    if (canComment) section.append(commentComposer(item));
+    const composer = canComment ? commentComposer(item) : null;
+    if (composer) {
+      composer.addEventListener('focusin', () => {
+        detailHash = '';
+        commentScrollTop = undefined;
+      });
+      section.append(composer);
+    }
+    if (cursor === comments.length) return section;
+
+    // A deep link can jump over thousands of bodies. Only render the requested
+    // article now, then fill the gaps in order without remounting that article.
+    const ahead = [];
+    mountCommentAnchor = id => {
+      const index = comments.findIndex(comment => comment.anchor === id);
+      if (index < cursor) return;
+      const article = commentArticle(path, comments[index]);
+      const next = ahead.findIndex(entry => entry.index > index);
+      section.insertBefore(article, ahead[next]?.article || composer);
+      ahead.splice(next < 0 ? ahead.length : next, 0, { index, article });
+      return article;
+    };
+    function mountBatch() {
+      if (generation !== commentMountGeneration || !section.isConnected || !state.open || reads.frozen ||
+          state.view !== 'detail' || state.detail?.comments !== comments) return;
+      commentMountFrame = undefined;
+      // Only insertions above a jump target can displace it. Let the reader
+      // scroll away at any time without being pulled back by later batches.
+      const follow = ahead.length && commentScrollTop === dialog.scrollTop &&
+        ahead.some(entry => '#' + entry.article.id === detailHash);
+      const active = shadow.activeElement;
+      const before = composer?.contains(active) ? active.getBoundingClientRect() : null;
+      const editing = before && before.bottom > 0 && before.top < dialog.clientHeight;
+      const until = performance.now() + budgetMs;
+      const end = Math.min(cursor + batchSize, comments.length);
+      do {
+        if (ahead[0]?.index === cursor) ahead.shift();
+        else section.insertBefore(commentArticle(path, comments[cursor]), ahead[0]?.article || composer);
+        cursor++;
+      } while (cursor < end && performance.now() < until);
+      if (follow) scrollToComment(detailHash);
+      else if (editing) {
+        // Correct only the residual shift after the browser's own scroll anchoring.
+        const shift = active.getBoundingClientRect().top - before.top;
+        dialog.scrollTop += shift;
+      }
+      if (cursor < comments.length) commentMountFrame = requestAnimationFrame(mountBatch);
+      else mountCommentAnchor = undefined;
+    }
+    commentMountFrame = requestAnimationFrame(mountBatch);
     return section;
   }
 
@@ -6508,7 +6644,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
   }
 
   function renderEditFile(editor, tools, rename, startRename) {
-    disposeEditorObserver();
+    disposeEditor?.();
     const draft = state.draft;
     const file = draft.files[state.selection];
     const body = element('div', 'editor-body');
@@ -6536,13 +6672,23 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     footer.append(element('span', '', t('⌘ / Ctrl + Enter 保存', '⌘ / Ctrl + Enter to save')), lines);
     let composing = false;
     let gutterCount = 0;
+    let lineCount = 0;
+    let grammar = picker.syncSelection().grammar;
+    let detectOnPaint = false;
+    let frame;
+    let highlightTimer;
+    let needsUpdate = false;
+    let deferHighlight = false;
     let previewOpen = false;
     const previewPane = element('div', 'edit-preview');
     previewPane.hidden = true;
     const previewButton = button(t('预览', 'Preview'), () => {
       previewOpen = !previewOpen;
       updatePreview();
-      if (!previewOpen) area.focus({ preventScroll: true });
+      if (!previewOpen) {
+        area.focus({ preventScroll: true });
+        scheduleFrame();
+      }
     }, 'btn ghost preview-file');
     function updatePreview() {
       const canPreview = isMarkdown(file.name);
@@ -6555,18 +6701,34 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       if (previewOpen) previewPane.replaceChildren(area.value.trim() ? markdownPreview(area.value) :
         element('p', 'rendered-md heading-meta', t('输入 Markdown 内容后，预览将显示在这里。', 'Enter Markdown to see a preview here.')));
     }
+    function scheduleFrame() {
+      if (frame === undefined && area.isConnected) frame = requestAnimationFrame(syncScroll);
+    }
+    function scheduleUpdate(defer = false) {
+      clearTimeout(highlightTimer);
+      needsUpdate = true;
+      deferHighlight = defer;
+      scheduleFrame();
+    }
     function syncScroll() {
+      frame = undefined;
+      if (!area.isConnected) return;
+      // Read once before changing line numbers, tokens or scrollbar insets.
+      const { offsetHeight, clientHeight, offsetWidth, clientWidth, scrollTop, scrollLeft } = area;
+      if (needsUpdate) {
+        needsUpdate = false;
+        updateEditor();
+      }
       if (surface.hidden) return;
-      const bottom = (area.offsetHeight - area.clientHeight) + 'px';
-      gutter.style.bottom = bottom;
-      highlight.style.bottom = bottom;
-      highlight.style.right = (area.offsetWidth - area.clientWidth) + 'px';
-      gutter.scrollTop = area.scrollTop;
-      highlight.scrollTop = area.scrollTop;
-      highlight.scrollLeft = area.scrollLeft;
+      const bottom = (offsetHeight - clientHeight) + 'px';
+      const right = (offsetWidth - clientWidth) + 'px';
+      if (gutter.style.bottom !== bottom) gutter.style.bottom = highlight.style.bottom = bottom;
+      if (highlight.style.right !== right) highlight.style.right = right;
+      gutter.scrollTop = scrollTop;
+      highlight.scrollTop = scrollTop;
+      highlight.scrollLeft = scrollLeft;
     }
     function paintOverlay(content, grammar, wrappedNumbers) {
-      if (!area.isConnected) return;
       const { lines, colored } = grammar || wrappedNumbers ? tokenLines(content, grammar, 2500, editorTextLimit) :
         { lines: [], colored: false };
       highlight.hidden = !colored && !wrappedNumbers;
@@ -6582,13 +6744,15 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
         }
       }
       highlight.replaceChildren(rows);
-      syncScroll();
     }
-    function updateEditor(deferHighlight = false) {
+    function updateEditor() {
       const content = area.value;
       let count = 1;
       for (let offset = content.indexOf('\n'); offset !== -1; offset = content.indexOf('\n', offset + 1)) count++;
-      setText(lines, t(count + ' 行', count + (count === 1 ? ' line' : ' lines')));
+      if (lineCount !== count) {
+        lineCount = count;
+        setText(lines, t(count + ' 行', count + (count === 1 ? ' line' : ' lines')));
+      }
       const numbered = count <= 2500;
       const wrappedNumbers = numbered && state.wordWrap;
       surface.classList.toggle('numbered', numbered);
@@ -6598,31 +6762,40 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
         gutterCount = unwrappedCount;
         gutter.textContent = Array.from({ length: gutterCount }, (_, index) => index + 1).join('\n');
       }
-      const { grammar } = picker.syncSelection();
+      if (detectOnPaint) {
+        grammar = picker.syncSelection().grammar;
+        detectOnPaint = false;
+      }
       const canHighlight = !composing && count <= 2500 && content.length > 0 &&
         content.length <= editorTextLimit && hasGrammar(grammar);
-      clearTimeout(editorHighlightTimer);
       if (canHighlight && deferHighlight) {
         paintOverlay(content, null, wrappedNumbers);
-        editorHighlightTimer = setTimeout(() => paintOverlay(content, grammar, wrappedNumbers), 70);
+        highlightTimer = setTimeout(scheduleUpdate, 70);
       } else {
         paintOverlay(content, canHighlight ? grammar : null, wrappedNumbers);
       }
     }
     area.addEventListener('input', () => {
       file.content = area.value;
-      updateEditor(true);
+      detectOnPaint = true;
+      scheduleUpdate(true);
     });
-    area.addEventListener('scroll', syncScroll);
-    editorResizeObserver = new ResizeObserver(syncScroll);
-    editorResizeObserver.observe(area);
+    area.addEventListener('scroll', scheduleFrame);
+    const observer = new ResizeObserver(scheduleFrame);
+    observer.observe(area);
+    disposeEditor = () => {
+      observer.disconnect();
+      clearTimeout(highlightTimer);
+      if (frame !== undefined) cancelAnimationFrame(frame);
+      disposeEditor = undefined;
+    };
     area.addEventListener('compositionstart', () => {
       composing = true;
-      updateEditor();
+      scheduleUpdate();
     });
     area.addEventListener('compositionend', () => {
       composing = false;
-      updateEditor();
+      scheduleUpdate();
     });
     area.addEventListener('keydown', event => {
       if (!event.isComposing && event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
@@ -6637,7 +6810,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     if (draft.path) tools.append(iconButton('edit', t('修改文件名', 'Rename file'), startRename, 'btn ghost icon rename-file'));
     tools.append(picker.field, wordWrapButton(editor, () => {
       area.wrap = state.wordWrap ? 'soft' : 'off';
-      updateEditor();
+      scheduleUpdate();
     }));
     const previous = editor.querySelector('.editor-body');
     if (previous) previous.replaceWith(body);
@@ -6645,7 +6818,9 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     syncWordWrap();
     updatePreview();
     return () => {
-      updateEditor();
+      grammar = picker.syncSelection().grammar;
+      detectOnPaint = false;
+      scheduleUpdate();
       updatePreview();
     };
   }
@@ -6713,11 +6888,6 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     await openDetail(path, { isPublic: draft.isPublic }, { selection: state.selection, display: saved.result });
     inform(created ? t('已在 GitHub 创建 Gist', 'Gist created on GitHub') : t('已保存到 GitHub Gist', 'Saved to GitHub Gist'));
   }
-
-  platform.watchSetting(wordWrapSetting, value => setWordWrap(value !== false));
-  void Promise.resolve(platform.readSetting(wordWrapSetting, true)).then(value => {
-    if (!wordWrapChanged) setWordWrap(value !== false);
-  }).catch(() => {});
 
   const currentUrl = new URL(location.href);
   const launchHash = /^#gist-workspace=(library|create(?::([a-f0-9]{32}))?)$/.exec(currentUrl.hash);
