@@ -78,7 +78,16 @@ async function fixture(browser, mount, run) {
   });
   const watch = async (...paths) => {
     for (const path of paths) watched.add(path);
-    await enableWatch();
+    await cdp.send('Fetch.enable', {
+      patterns: [...watched, '/__gist_workspace_watch__'].flatMap(path => {
+        if (path.startsWith('https://')) return [{ urlPattern: path + '*', requestStage: 'Request' }];
+        const escaped = escapePattern(path);
+        return [
+          { urlPattern: origin + escaped + '*', requestStage: 'Request' },
+          { urlPattern: 'https://gist.githubusercontent.com' + escaped + '*', requestStage: 'Request' },
+        ];
+      }),
+    });
   };
   cdp.on('Fetch.requestPaused', async ({ requestId, request }) => {
     const url = new URL(request.url);
@@ -419,7 +428,7 @@ async function checkFreezeTimers({ page, serve, open, card }) {
 async function checkUnmarkedError({ page, serve, open, card, frozen }) {
   const path = profile + '/c0ffee';
   serve(profile, row(path, 1));
-  serve(path, { status: 403, contentType: 'text/html', body: html('denied', '') });
+  serve(path, { status: 403, contentType: 'text/html', body: '<!doctype html><meta charset="utf-8"><title>Test</title><body>denied</body>' });
   serve(path + '/edit', editForm(path, 'main.js'));
   await open();
   await card(path).locator('.card-title').click();
@@ -470,6 +479,185 @@ async function checkHighlightClear({ page, serve, open, card }) {
   assert.doesNotMatch(await page.locator('#gist-workspace-extension').textContent(), new RegExp(token));
 }
 
+async function postCommentDraft({ page, serve, open, card }, submitted, rendered, { keep = false } = {}) {
+  const path = profile + '/c0ffee';
+  const detail = files(path, 'main.js') + commentForm(path);
+  serve(profile, row(path, 1));
+  serve(path, detail);
+  serve(path + '/edit', editForm(path, 'main.js'));
+  serve(path + '/comments', 'ok');
+  if (await page.locator('.gw-main[aria-pressed="true"]').count()) {
+    if (await page.locator('.back').count()) await page.locator('.back').click();
+  } else {
+    await open();
+  }
+  await card(path).locator('.card-title').click();
+  const text = page.locator('.comment-form textarea');
+  await text.fill(submitted);
+  serve(path, detail + '<div class="js-comment-container"><a class="author">tester</a><div class="comment-body">' + rendered + '</div></div>');
+  await page.locator('.comment-form button[type="submit"]').click();
+  if (keep) {
+    await page.locator('.toast:not([hidden])').filter({ hasText: '尚未确认' }).waitFor();
+    assert.equal(await text.inputValue(), submitted);
+    return;
+  }
+  await page.waitForFunction(() => {
+    const root = document.querySelector('#gist-workspace-extension')?.shadowRoot;
+    return root?.querySelector('.comment-form textarea')?.value === '';
+  });
+  await page.locator('.toast:not([hidden])').filter({ hasText: '评论已发表' }).waitFor();
+  assert.equal(await text.inputValue(), '');
+}
+
+async function checkMarkdownComments(context) {
+  const asset = origin + '/user-attachments/assets/abc123';
+  await postCommentDraft(context, '**bold**', '<p><strong>bold</strong></p>');
+  await postCommentDraft(context, '**Bold** text with *italics* and `code`',
+    '<p><strong>Bold</strong> text with <em>italics</em> and <code>code</code></p>');
+  await postCommentDraft(context, '- first item\n- second item', '<ul><li>first item</li><li>second item</li></ul>');
+  await postCommentDraft(context, '```js\nconst x = 1;\n```\nDone', '<pre><code>const x = 1;\n</code></pre><p>Done</p>');
+  await postCommentDraft(context, '![shot\\[1\\].png](' + asset + ')',
+    '<p><a href="' + asset + '"><img src="' + asset + '" alt="shot[1].png"></a></p>');
+  await postCommentDraft(context, '![image.png](' + asset + ')',
+    '<p><a href="' + asset + '"><img src="' + asset + '" alt="Image"></a></p>');
+}
+
+async function checkCommentFalsePositives(context) {
+  await postCommentDraft(context, 'ok', '<p>Looks good to me</p>', { keep: true });
+  await postCommentDraft(context, 'Fix **bug**:\n![image.png](' + origin + '/user-attachments/assets/abc123)',
+    '<p>I deleted image.png yesterday</p>', { keep: true });
+}
+
+async function checkEmptyLoginFreeze({ page, serve, open, card, frozen }) {
+  const path = profile + '/c0ffee';
+  const empty = { contentType: 'text/html', body: '<!doctype html><meta charset="utf-8"><meta name="user-login" content=""><title>Test</title><body><main>signed out secret content</main></body>' };
+  serve(profile, row(path, 1, 'private.js', true));
+  serve(path, files(path, 'main.js') + `<include-fragment src="${path}/subscription"></include-fragment>`);
+  serve(path + '/edit', editForm(path, 'main.js'));
+  serve(path + '/subscription', empty);
+  await open();
+  await card(path).locator('.card-title').click();
+  await frozen.waitFor();
+  assert.doesNotMatch(await page.locator('#gist-workspace-extension').textContent(), /private\.js|secret content/);
+}
+
+async function checkEmptyLoginError({ page, serve, open, card, frozen }) {
+  const path = profile + '/c0ffee';
+  serve(profile, row(path, 1, 'secret.js', true));
+  serve(path, { status: 403, contentType: 'text/html', body: '<!doctype html><meta charset="utf-8"><meta name="user-login" content=""><title>Test</title><body><main>denied secret content</main></body>' });
+  serve(path + '/edit', editForm(path, 'main.js'));
+  await open();
+  await card(path).locator('.card-title').click();
+  await frozen.waitFor();
+  assert.equal(await page.locator('.card').count(), 0);
+}
+
+async function checkSubscriptionSecondClick({ page, serve, open, card, calls }) {
+  const path = profile + '/c0ffee';
+  serve(profile, row(path, 1));
+  serve(path, files(path, 'main.js') + `<include-fragment src="${path}/subscription"></include-fragment>`);
+  serve(path + '/edit', editForm(path, 'main.js'));
+  serve(path + '/subscription', unsubscribeForm(path));
+  serve(path + '/unsubscribe', 'ok');
+  await open();
+  await card(path).locator('.card-title').click();
+  await page.locator('#gist-subscription button').waitFor({ state: 'attached' });
+  serve(path + '/subscription', { contentType: 'text/html', body: html('<main>no form</main>') });
+  await page.locator('#gist-subscription button').evaluate(node => node.click());
+  await page.locator('.toast').filter({ hasText: '未返回可确认的订阅状态' }).waitFor();
+  assert.equal(await page.locator('#gist-subscription button').textContent(), '取消订阅');
+  await page.locator('#gist-subscription button').evaluate(node => node.click());
+  await page.locator('.toast').filter({ hasText: '未返回可确认的订阅状态' }).waitFor();
+  assert.equal(calls.filter(call => call.method === 'POST' && call.path === path + '/unsubscribe').length, 2);
+  assert.doesNotMatch(await page.locator('.toast:not([hidden])').textContent(), /无效的响应/);
+}
+
+async function checkRawLoginFile({ page, serve, open, card }) {
+  const path = '/other/deadbeef';
+  serve(profile, row(profile + '/aaaaa', 1));
+  serve(profile + '/starred', row(path, 1, 'login'));
+  serve(path, files(path, 'login'));
+  serve(path + '/raw/login', { contentType: 'text/plain', body: 'RAW_LOGIN_FILE' });
+  await open();
+  await page.getByRole('button', { name: '我的收藏', exact: true }).click();
+  await card(path).locator('.card-title').click();
+  await page.locator('.detail-editor').waitFor();
+  assert.match(await page.locator('.detail-source').textContent(), /RAW_LOGIN_FILE/);
+  assert.equal(await page.locator('.editor-notice').count(), 0);
+}
+
+async function checkRawSessionOwner({ page, serve, open, card }) {
+  const path = '/session/deadbeef';
+  serve(profile, row(profile + '/aaaaa', 1));
+  serve(profile + '/starred', row(path, 1, 'a.js'));
+  serve(path, files(path, 'a.js'));
+  serve(path + '/raw/a.js', { contentType: 'text/plain', body: 'RAW_SESSION_OWNER' });
+  await open();
+  await page.getByRole('button', { name: '我的收藏', exact: true }).click();
+  await card(path).locator('.card-title').click();
+  await page.locator('.detail-editor').waitFor();
+  assert.match(await page.locator('.detail-source').textContent(), /RAW_SESSION_OWNER/);
+  assert.equal(await page.locator('.editor-notice').count(), 0);
+}
+
+async function checkRawCdnCrossGist({ page, serve, open, card, watch }) {
+  const path = '/other/deadbeef';
+  const cdn = 'https://gist.githubusercontent.com/evil/cafebabe99/raw/evil.js';
+  serve(profile, row(profile + '/aaaaa', 1));
+  serve(profile + '/starred', row(path, 1, 'a.js'));
+  serve(path, files(path, 'a.js'));
+  serve(path + '/raw/a.js', { redirect: cdn });
+  await watch(cdn);
+  serve('/evil/cafebabe99/raw/evil.js', { contentType: 'text/plain', body: 'HIJACKED_OTHER_GIST_ON_CDN' });
+  await open();
+  await page.getByRole('button', { name: '我的收藏', exact: true }).click();
+  await card(path).locator('.card-title').click();
+  await page.locator('.detail-editor').waitFor();
+  await page.locator('.editor-notice').waitFor();
+  assert.doesNotMatch(await page.locator('.detail-source').textContent(), /HIJACKED_OTHER_GIST_ON_CDN/);
+}
+
+async function checkSlowForkComment({ page, serve, hold, open, card, watch }) {
+  const path = '/other/c0ffee';
+  const forked = profile + '/fffff';
+  serve(profile, row(profile + '/aaaaa', 1));
+  serve(profile + '/starred', row(path, 1, 'other.js'));
+  serve(path, files(path, 'main.js') + `<form method="post" action="${path}/fork">${token}</form>` + commentForm(path));
+  serve(path + '/raw/main.js', { contentType: 'text/plain', body: '42' });
+  const fork = hold('POST ' + path + '/fork');
+  serve(forked, files(forked, 'fork.js'));
+  serve(forked + '/edit', editForm(forked, 'fork.js'));
+  await watch(forked, forked + '/edit');
+  await open();
+  await page.getByRole('button', { name: '我的收藏', exact: true }).click();
+  await card(path).locator('.card-title').click();
+  await page.locator('.comment-form textarea').fill('my unsent comment on original gist');
+  await page.getByRole('button', { name: 'Fork', exact: true }).click();
+  fork({ redirect: forked });
+  await page.locator('.toast').filter({ hasText: '已 Fork' }).waitFor();
+  assert.equal(await page.locator('.comment-form textarea').inputValue(), 'my unsent comment on original gist');
+  assert.match(await page.locator('.toast a.toast-link').getAttribute('href'), /\/tester\/fffff$/);
+}
+
+async function checkOneFileFilter({ page, serve, open, card, count }) {
+  const path = profile + '/c0ffee';
+  serve(profile, row(path, 1, 'main.js', false, ''));
+  serve(path, files(path, 'main.js'));
+  serve(path + '/edit', editForm(path, 'main.js'));
+  serve(profile + '/starred', row(path, 1, 'main.js', false, ''));
+  await open();
+  await card(path).locator('.card-title').click();
+  await page.locator('.detail-editor').waitFor();
+  await page.locator('.back').click();
+  await page.getByRole('button', { name: '我的收藏', exact: true }).click();
+  await card(path).waitFor();
+  const before = count(path);
+  await page.locator('#library-query').fill('main');
+  await card(path).waitFor();
+  await page.waitForTimeout(300);
+  assert.equal(count(path), before, 'One-file undated Gists must not refetch detail for filters');
+}
+
 module.exports = async function checkReviewFixes(browser, mount) {
   const checks = [
     checkBareSubscription, checkUploadFreeze, checkSlowFork, checkCommentConfirm,
@@ -477,6 +665,9 @@ module.exports = async function checkReviewFixes(browser, mount) {
     checkLoginCase, checkLanguageFreshness, checkSearchRedirect, checkSearchSlash,
     checkPagingCase, checkSearchDedup, checkRawRedirect, checkSubscriptionUnknown,
     checkCloseStar, checkCloseUpload, checkFreezeTimers,
+    checkMarkdownComments, checkCommentFalsePositives, checkEmptyLoginFreeze, checkEmptyLoginError,
+    checkSubscriptionSecondClick, checkRawLoginFile, checkRawSessionOwner, checkRawCdnCrossGist,
+    checkSlowForkComment, checkOneFileFilter,
   ];
   for (const check of checks) await fixture(browser, mount, check);
   console.log('PASS review-fixes: H1-H4 M1-M8 L1-L2 dual-end regressions');

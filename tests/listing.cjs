@@ -144,6 +144,7 @@ async function checkIdentity({ page, serve, hold, open, card, count, waitFor }, 
   const path = '/tester/c0ffee';
   const wrong = { contentType: 'text/html', body: '<meta name="user-login" content="stranger">secret content' };
   const signedOut = { contentType: 'text/html', body: '<main>signed out</main>' };
+  const signedOutEmpty = { contentType: 'text/html', body: '<!doctype html><meta charset="utf-8"><meta name="user-login" content=""><title>Test</title><body>secret content</body>' };
   const sibling = '/tester/dead01';
   const frozen = page.locator('.account-changed');
   serve(profile, row(path, mode === 'enrichment' ? 2 : 1, 'private.js', true) + row(sibling));
@@ -154,13 +155,14 @@ async function checkIdentity({ page, serve, hold, open, card, count, waitFor }, 
   if (mode === 'enrichment') serve(path, wrong);
   if (mode === 'display') serve(path, signedOut);
   if (mode === 'edit') serve(path + '/edit', wrong);
-  if (mode === 'subscription') serve(path + '/subscription', wrong);
+  if (mode === 'subscription') serve(path + '/subscription', signedOutEmpty);
+  if (mode === 'error') serve(path, { ...signedOutEmpty, status: 403 });
   if (mode === 'search') serve('/search?q=example', wrong);
   const cancelled = !['list', 'search', 'enrichment'].includes(mode) &&
     page.waitForEvent('requestfailed', request => request.url() === origin + sibling);
   if (cancelled) await waitFor(sibling, open);
   else await open();
-  if (['display', 'edit', 'subscription'].includes(mode)) await card(path).locator('.card-title').click();
+  if (['display', 'edit', 'subscription', 'error'].includes(mode)) await card(path).locator('.card-title').click();
   if (mode === 'search') {
     await page.getByRole('button', { name: '代码库', exact: true }).click();
     await page.locator('#library-query').fill('example');
@@ -659,7 +661,7 @@ module.exports = async function checkListing(browser, mount) {
   await fixture(browser, mount, checkBackfill);
   await fixture(browser, mount, checkScheduling);
   await fixture(browser, mount, checkReadErrors);
-  for (const mode of ['list', 'display', 'edit', 'enrichment', 'search', 'subscription', 'host']) {
+  for (const mode of ['list', 'display', 'edit', 'enrichment', 'search', 'subscription', 'error', 'host']) {
     await fixture(browser, mount, context => checkIdentity(context, mode));
   }
   await fixture(browser, mount, checkWrites);

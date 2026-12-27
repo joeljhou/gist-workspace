@@ -222,7 +222,7 @@
     if (reads.frozen) {
       throw readError('identity', t(...listing.changed));
     }
-    if (viewer != null && String(viewer).trim() && viewerMismatch(viewer)) {
+    if (viewer != null && viewerMismatch(viewer)) {
       freezeWorkspace();
       throw readError('identity', t(...listing.changed));
     }
@@ -396,7 +396,7 @@
         img.alt.toLowerCase() === '@' + match[1].toLowerCase())?.getAttribute('src'),
       languages: known?.languages || [detectLanguage(filename, preview).name],
       filenames: known?.filenames || [filename],
-      fileCount, enrichmentStatus: fileCount > 1 && !known ? 'notRequested' : (provisional ? 'provisional' : 'complete'),
+      fileCount, enrichmentStatus: fileCount > 1 && !known ? 'notRequested' : (fileCount > 1 && provisional ? 'provisional' : 'complete'),
       isPublic: !secretLabel(meta),
       date,
       preview,
@@ -459,7 +459,7 @@
       if (normalizedPathname(item.path) !== key || item.fileCount > files.length) return;
       if (item.date && summary.date && item.date !== summary.date) return;
       listingJobs.get(item)?.controller.abort();
-      Object.assign(item, summary, { enrichmentStatus: summary.date && item.date === summary.date ? 'complete' : 'provisional', enrichmentError: null });
+      Object.assign(item, summary, { enrichmentStatus: item.fileCount > 1 && !(summary.date && item.date === summary.date) ? 'provisional' : 'complete', enrichmentError: null });
     };
     for (const entry of libraryCache.values()) entry.items.forEach(fill);
     publicSearch?.byPath.forEach(fill);
@@ -595,7 +595,7 @@
     const input = doc.querySelector('[name="' + descriptionField + '"]');
     const form = input?.form;
     if (!form || form.method.toLowerCase() !== 'post' ||
-        sameSite(form.getAttribute('action')).pathname !== (path || '/') ||
+        normalizedPathname(sameSite(form.getAttribute('action')).pathname) !== normalizedPathname(path || '/') ||
         !form.querySelector('[name="authenticity_token"]') ||
         !form.querySelector('textarea.js-blob-contents')) {
       throw uiError(t('GitHub 的编辑表单不可用，请打开 GitHub 原页面查看。', 'The GitHub edit form is unavailable. Open the original Gist to check it.'));
@@ -617,6 +617,7 @@
   }
 
   async function saveGist(draft, description, files) {
+    assertHostViewer();
     const native = await getNativeForm(draft.path);
     if (draft.path && fingerprint(native) !== draft.original) {
       throw uiError(t('这条 Gist 在别处更新过。请复制你的改动，取消编辑后重新打开它。', 'Someone updated this Gist. Copy your changes, cancel editing and reopen it.'));
@@ -639,7 +640,8 @@
 
     let result;
     try {
-      result = await readDocument(sameSite(draft.path || '/'), AbortSignal.timeout(25000), { method: 'POST', body });
+      assertHostViewer();
+      result = await readDocument(sameSite(draft.path || '/'), AbortSignal.any([sessionWrites.signal, AbortSignal.timeout(25000)]), { method: 'POST', body });
       reads.generation++;
     } catch (error) {
       if (error.name === 'TimeoutError' || error instanceof TypeError) {
@@ -647,11 +649,11 @@
       }
       throw error;
     }
-    const savedPath = result.url.pathname.replace(/\/$/, '');
+    const savedPath = normalizedPathname(result.url.pathname);
     const match = savedPath.match(gistPath);
     if (!match || !sameLogin(match[1], login) ||
-        (draft.path && savedPath !== draft.path) ||
-        ![...result.doc.querySelectorAll('a[href]')].some(a => a.getAttribute('href') === savedPath + '/edit')) {
+        (draft.path && savedPath !== normalizedPathname(draft.path)) ||
+        ![...result.doc.querySelectorAll('a[href]')].some(a => normalizedPathname(a.getAttribute('href') || '') === savedPath + '/edit')) {
       const message = result.doc.querySelector('.flash-error, .flash-warn, .errors, [role="alert"].flash')?.textContent.trim();
       throw uiError(message || t('GitHub 未返回保存后的 Gist，请检查标题和文件名。', 'GitHub did not return the saved Gist. Check the title and filenames.'));
     }
@@ -3708,23 +3710,29 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     });
   }
 
+  function parseRawPath(pathname) {
+    const match = String(pathname || '').match(/^\/([^/]+)\/([a-f0-9]{5,64})\/raw\/(?:[a-f0-9]+\/)?(.+)$/i);
+    if (!match) return null;
+    try {
+      return { owner: match[1].toLowerCase(), gistId: match[2].toLowerCase(), filename: decodeURIComponent(match[3]) };
+    } catch {
+      return null;
+    }
+  }
+
   function expectedRawResponse(result, file) {
     const url = URL.parse(result.url);
     if (!url || url.username || url.password) return false;
     const trusted = url.origin === location.origin ||
       /^https:\/\/gist(?:\.github|\.githubusercontent)\.com$/i.test(url.origin);
     if (!trusted) return false;
-    const path = normalizedPathname(url.pathname);
-    if (path === '/login' || path.endsWith('/login') || /\/(?:login|session)(?:\/|$)/i.test(url.pathname)) return false;
     const type = result.headers.get('Content-Type') || '';
     if (/text\/html/i.test(type)) return false;
-    const gist = file.raw && URL.parse(file.raw, location.origin);
-    const id = gist?.pathname.match(/\/([a-f0-9]{5,64})(?:\/|$)/i)?.[1];
-    if (id && !url.pathname.toLowerCase().includes(id.toLowerCase()) && !/gist\.githubusercontent\.com$/i.test(url.hostname)) return false;
-    if (url.origin === location.origin || /gist\.github\.com$/i.test(url.hostname)) {
-      return /\/raw\//i.test(url.pathname);
-    }
-    return /\/raw\//i.test(url.pathname) || Boolean(id && url.pathname.toLowerCase().includes(id.toLowerCase()));
+    const expected = file.raw && URL.parse(file.raw, location.origin);
+    const wanted = expected && parseRawPath(expected.pathname);
+    const actual = parseRawPath(url.pathname);
+    return Boolean(wanted && actual && wanted.owner === actual.owner &&
+      wanted.gistId === actual.gistId && wanted.filename === actual.filename);
   }
 
   async function readPublicFile(file, signal) {
@@ -3758,24 +3766,95 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     });
   }
 
-  function compactCommentText(value) {
-    return String(value || '')
-      .replace(/!\[[^\]]*\]\([^)]+\)/g, ' ')
-      .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
-      .replace(/\s+/g, '')
-      .toLowerCase();
+  function normalizeCommentPlain(value) {
+    return String(value || '').replace(/\s+/g, ' ').trim();
+  }
+
+  function commentPlainFromNode(root) {
+    if (!root) return '';
+    const parts = [];
+    const walk = node => {
+      if (node.nodeType === Node.TEXT_NODE) {
+        parts.push(node.textContent);
+        return;
+      }
+      if (node.nodeType !== Node.ELEMENT_NODE) return;
+      if (node.tagName === 'IMG' || node.tagName === 'SCRIPT' || node.tagName === 'STYLE') return;
+      if (node.tagName === 'BR') {
+        parts.push('\n');
+        return;
+      }
+      const block = /^(?:P|DIV|LI|H[1-6]|PRE|BLOCKQUOTE|TR|UL|OL|TABLE|SECTION|ARTICLE)$/.test(node.tagName);
+      if (block) parts.push('\n');
+      for (const child of node.childNodes) walk(child);
+      if (block) parts.push('\n');
+    };
+    walk(root);
+    return normalizeCommentPlain(parts.join(''));
+  }
+
+  function commentAssetKeys(value) {
+    const keys = new Set();
+    if (!value) return keys;
+    try {
+      const url = new URL(value, location.origin);
+      keys.add(url.href.toLowerCase());
+      keys.add((url.origin + url.pathname).toLowerCase());
+      keys.add(url.pathname.toLowerCase());
+      const parts = url.pathname.split('/').filter(Boolean);
+      const last = decodeURIComponent(parts.at(-1) || '');
+      if (last) keys.add(last.toLowerCase());
+      const asset = url.pathname.match(/\/user-attachments\/assets\/([^/]+)/i)?.[1];
+      if (asset) keys.add(decodeURIComponent(asset).toLowerCase());
+    } catch {}
+    return keys;
+  }
+
+  function commentImageRecord(img) {
+    const alt = (img.getAttribute('alt') || '').trim();
+    const keys = commentAssetKeys(img.getAttribute('src'));
+    for (const key of commentAssetKeys(img.closest('a')?.getAttribute('href'))) keys.add(key);
+    if (alt) keys.add(alt.toLowerCase());
+    return { alt, keys };
+  }
+
+  function commentImagesFrom(root) {
+    return [...(root?.querySelectorAll('img') || [])].map(commentImageRecord);
+  }
+
+  function submittedCommentEvidence(submitted) {
+    const html = markdownParser.parse(String(submitted || ''), { gfm: true });
+    const doc = new DOMParser().parseFromString(String(html || ''), 'text/html');
+    return { text: commentPlainFromNode(doc.body), images: commentImagesFrom(doc.body) };
+  }
+
+  function commentImagesMatch(wanted, rendered) {
+    if (!wanted.length) return true;
+    if (rendered.length < wanted.length) return false;
+    const used = new Set();
+    return wanted.every(image => {
+      const index = rendered.findIndex((candidate, position) => {
+        if (used.has(position)) return false;
+        for (const key of image.keys) {
+          if (candidate.keys.has(key)) return true;
+        }
+        if (!/^image$/i.test(candidate.alt)) return false;
+        return [...image.keys].some(key => [...candidate.keys].some(value => value.includes(key) || key.includes(value)));
+      });
+      if (index < 0) return false;
+      used.add(index);
+      return true;
+    });
   }
 
   function commentHasContentEvidence(comment, submitted) {
-    const rendered = compactCommentText(comment.body?.textContent);
-    const wanted = compactCommentText(submitted);
-    if (wanted && (rendered === wanted || rendered.includes(wanted) || wanted.includes(rendered) && rendered.length >= Math.min(8, wanted.length))) {
-      return true;
-    }
-    const images = [...String(submitted || '').matchAll(/!\[([^\]]+)\]\([^)]+\)/g)].map(match => match[1].toLowerCase());
-    if (!images.length) return false;
-    const alts = [...(comment.body?.querySelectorAll('img') || [])].map(img => (img.getAttribute('alt') || '').toLowerCase());
-    return images.every(name => alts.includes(name) || rendered.includes(compactCommentText(name)));
+    if (!comment.body) return false;
+    const wanted = submittedCommentEvidence(submitted);
+    if (wanted.text !== commentPlainFromNode(comment.body)) return false;
+    const renderedImages = commentImagesFrom(comment.body);
+    if (!wanted.images.length) return true;
+    if (!renderedImages.length) return false;
+    return commentImagesMatch(wanted.images, renderedImages);
   }
 
   function confirmedPostedComment(comments, { expected, anchors, viewerLogin, submitted }) {
@@ -3908,7 +3987,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
 
   async function readSubscription(item, signal, { verify = false } = {}) {
     const fragment = item.actions.subscriptions;
-    if (!fragment || fragment !== item.path + '/subscription') return { confirmed: false };
+    if (!fragment || normalizedPathname(fragment) !== normalizedPathname(item.path + '/subscription')) return { confirmed: false };
     const generation = reads.generation;
     const detailRequest = state.detailRequest;
     try {
@@ -3919,8 +3998,10 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       const unsubscribe = readAction(doc, item.path + '/unsubscribe');
       const subscribe = readAction(doc, item.path + '/subscribe');
       if (!unsubscribe && !subscribe) {
-        item.subscription = null;
-        if (state.open && state.detail === item && state.view === 'detail') updateSubscription(item);
+        if (!verify) {
+          item.subscription = null;
+          if (state.open && state.detail === item && state.view === 'detail') updateSubscription(item);
+        }
         return { confirmed: false };
       }
       item.subscription = unsubscribe || subscribe;
@@ -4056,7 +4137,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       invalidateLibrary('mine');
       const canOpen = state.open && !reads.frozen && started.open && state.view === started.view &&
         state.detail?.path === started.path && state.detailRequest === started.request &&
-        !state.draft && !started.draft && !isDirty();
+        !state.draft && !started.draft && !isDirty() && !hasCommentDraftData(state.commentDraft);
       if (!canOpen) {
         if (state.open) {
           inform(t('已 Fork 到我的 Gist。当前草稿或页面已切换，未自动打开。', 'Forked to My Gists. The current draft or view was left unchanged.'), path);
@@ -4065,7 +4146,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
         return;
       }
       const opened = await openDetail(path);
-      if (opened?.error) {
+      if (!opened || opened.error) {
         inform(t('已 Fork，但未能打开新的 Gist。', 'Forked, but the new Gist could not be opened.'), path);
       } else {
         inform(t('已 Fork 到我的 Gist', 'Forked to My Gists'));
@@ -4083,7 +4164,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     if (!container || !item.subscription) return;
     const subscribed = item.isSubscribed;
     const control = button(subscribed ? t('取消订阅', 'Unsubscribe') : t('订阅', 'Subscribe'), async () => {
-      if (state.actionPending) return;
+      if (state.actionPending || !item.subscription) return;
       state.actionPending = true;
       control.disabled = true;
       try {
@@ -4556,7 +4637,6 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
   async function postComment(draft) {
     const { path, viewerLogin } = state.detail;
     const { detailRequest } = state;
-    const count = state.detail.comments.length;
     const anchors = new Set(state.detail.comments.map(comment => comment.anchor).filter(Boolean));
     const { revision } = draft;
     state.actionPending = true;

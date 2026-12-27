@@ -498,7 +498,14 @@ async function checkCommentDraftLifecycle(browser) {
     else if (url.pathname === '/tester/c0ffee1') {
       const items = posted.map((body, index) => {
         const text = new URLSearchParams(body).get('comment[body]') || '';
-        return `<div id="gistcomment-${index + 1}" class="js-comment-container"><a class="author">${servedLogin}</a><div class="comment-body">${text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('\n', '<br>')}</div></div>`;
+        const rendered = text.split('\n').map(line => {
+          const image = /^!\[([^\]]+)\]\(([^)]+)\)$/.exec(line);
+          if (!image) return line.replaceAll('&', '&amp;').replaceAll('<', '&lt;');
+          const href = image[2].replaceAll('&', '&amp;').replaceAll('"', '&quot;');
+          const alt = image[1].replaceAll('&', '&amp;').replaceAll('"', '&quot;');
+          return `<a href="${href}"><img src="${href}" alt="${alt}"></a>`;
+        }).join('<br>');
+        return `<div id="gistcomment-${index + 1}" class="js-comment-container"><a class="author">${servedLogin}</a><div class="comment-body">${rendered}</div></div>`;
       }).join('');
       body = gistDetail('/tester/c0ffee1', 'Comment fixture 1', 'first.js', items);
     } else if (url.pathname === '/tester/c0ffee1/edit') body = gistEdit('/tester/c0ffee1', 'Comment fixture 1', 'first.js');
