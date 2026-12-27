@@ -2330,37 +2330,157 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     if (entry.baseStatus === 'reading') entry.baseStatus = 'paused';
   }
 
+  function libraryPageKey(value, root) {
+    const url = new URL(value || root, location.origin);
+    return listingKey(url.pathname) + url.search;
+  }
+
+  function numericLibraryPage(path) {
+    if (!path) return 1;
+    const url = new URL(path, location.origin);
+    if (url.searchParams.has('since')) return null;
+    const page = Number(url.searchParams.get('page'));
+    return Number.isInteger(page) && page > 1 ? page : null;
+  }
+
+  function libraryPageHref(scope, sort, page) {
+    const url = sameSite(scope === 'starred' ? starredPath : profilePath);
+    const [, field, direction] = librarySorts[sort];
+    if (sort !== 'created-desc') {
+      url.searchParams.set('direction', direction);
+      url.searchParams.set('sort', field);
+    }
+    if (page > 1) url.searchParams.set('page', String(page));
+    return url.href;
+  }
+
+  function publishLibraryPage(entry, path, result) {
+    const root = entry.scope === 'starred' ? starredPath : profilePath;
+    if (!entry.seen.size) entry.items = [];
+    for (const item of result.items) {
+      const key = listingKey(item.path);
+      if (entry.paths.has(key)) continue;
+      entry.paths.add(key);
+      entry.items.push(item);
+    }
+    if (result.next && (libraryPageKey(result.next, root) === libraryPageKey(path, root) ||
+        [...entry.seen].some(seen => libraryPageKey(seen, root) === libraryPageKey(result.next, root)))) {
+      throw uiError(t(...listing.repeatedPage));
+    }
+    entry.seen.add(path);
+    entry.next = result.next;
+    if (entry === currentListing()) renderLoadedLibrary();
+  }
+
+  function serialLibraryOnly(entry, error) {
+    if (listingDetails.limit <= 1) return true;
+    if (!error) return false;
+    return error.kind === 'rateLimit' || error.name === 'TimeoutError' || error.kind === 'network' ||
+      (error.kind === 'http' && error.status >= 500);
+  }
+
+  async function readLibraryPage(entry, path, signal) {
+    return readLibrary(path, entry.scope, entry.sort, signal, { allowHost: !entry.seen.size && entry.allowHost });
+  }
+
+  async function speculateLibraryPages(entry, signal) {
+    const start = numericLibraryPage(entry.next);
+    if (!start) return false;
+    const inflight = new Map();
+    const buffered = new Map();
+    let expect = start;
+    let stop = false;
+    const launch = page => {
+      if (stop || inflight.size >= 2 || inflight.has(page) || buffered.has(page) || page < expect) return;
+      const path = page === start ? entry.next : libraryPageHref(entry.scope, entry.sort, page);
+      const local = new AbortController();
+      const onAbort = () => local.abort(signal.reason);
+      signal.addEventListener('abort', onAbort, { once: true });
+      const pending = readLibraryPage(entry, path, local.signal).then(
+        result => ({ page, path, result, local }),
+        error => ({ page, path, error, local }),
+      ).finally(() => signal.removeEventListener('abort', onAbort));
+      inflight.set(page, { pending, local });
+    };
+    const dropLarger = page => {
+      stop = true;
+      for (const [number, job] of inflight) {
+        if (number > page) job.local.abort();
+      }
+      for (const number of [...buffered.keys()]) if (number > page) buffered.delete(number);
+    };
+    launch(start);
+    launch(start + 1);
+    try {
+      while (inflight.size) {
+        const settled = await Promise.race([...inflight.values()].map(job => job.pending));
+        inflight.delete(settled.page);
+        if (stop && settled.page > expect) continue;
+        buffered.set(settled.page, settled);
+        while (buffered.has(expect)) {
+          const item = buffered.get(expect);
+          buffered.delete(expect);
+          if (item.error) {
+            if (signal.aborted) throw item.error;
+            if (stop) continue;
+            entry.pageFailures = (entry.pageFailures || 0) + 1;
+            if (serialLibraryOnly(entry, item.error) || entry.pageFailures >= 2) {
+              entry.serialOnly = true;
+              dropLarger(expect - 1);
+              entry.next = item.path;
+              return true;
+            }
+            throw item.error;
+          }
+          entry.pageFailures = 0;
+          publishLibraryPage(entry, item.path, item.result);
+          if (!item.result.items.length || !item.result.next) {
+            dropLarger(expect);
+            entry.next = null;
+            return true;
+          }
+          const nextPage = numericLibraryPage(item.result.next);
+          if (nextPage !== expect + 1) {
+            entry.serialOnly = true;
+            dropLarger(expect);
+            return true;
+          }
+          expect++;
+          launch(expect + 1);
+        }
+      }
+      return true;
+    } catch (error) {
+      dropLarger(0);
+      throw error;
+    }
+  }
+
   // Commit the cursor with the page, so interrupted reads resume at the first
   // uncommitted URL. The scan promise covers pagination only.
   async function scanLibrary(entry) {
-    const { scope, sort, controller } = entry;
+    const { controller } = entry;
     const { signal } = controller;
-    const root = scope === 'starred' ? starredPath : profilePath;
     entry.baseStatus = 'reading';
     entry.error = '';
     try {
-      do {
-        const path = entry.next;
-        const result = await readLibrary(path, scope, sort, signal, { allowHost: !entry.seen.size && entry.allowHost });
+      if (!entry.seen.size) {
+        const result = await readLibraryPage(entry, entry.next, signal);
         signal.throwIfAborted();
-        if (!entry.seen.size) entry.items = [];
-        for (const item of result.items) {
-          const key = listingKey(item.path);
-          if (entry.paths.has(key)) continue;
-          entry.paths.add(key);
-          entry.items.push(item);
+        publishLibraryPage(entry, entry.next, result);
+      }
+      while (entry.next) {
+        signal.throwIfAborted();
+        const nextPage = numericLibraryPage(entry.next);
+        if (!entry.serialOnly && nextPage === (entry.seen.size + 1) && !serialLibraryOnly(entry)) {
+          await speculateLibraryPages(entry, signal);
+          continue;
         }
-        const pageKey = value => {
-          const url = new URL(value || root, location.origin);
-          return listingKey(url.pathname) + url.search;
-        };
-        if (result.next && (pageKey(result.next) === pageKey(path) || [...entry.seen].some(seen => pageKey(seen) === pageKey(result.next)))) {
-          throw uiError(t(...listing.repeatedPage));
-        }
-        entry.seen.add(path);
-        entry.next = result.next;
-        if (entry === currentListing()) renderLoadedLibrary();
-      } while (entry.next);
+        const path = entry.next;
+        const result = await readLibraryPage(entry, path, signal);
+        signal.throwIfAborted();
+        publishLibraryPage(entry, path, result);
+      }
       entry.baseStatus = 'complete';
     } catch (error) {
       if (signal.aborted) return;

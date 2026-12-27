@@ -327,5 +327,92 @@ module.exports = async function checkPhase2Rest(browser, mount) {
   await fixture(browser, mount, context => checkHostPageAndSortSkip(context, profile + '?sort=updated&direction=desc'), {
     start: profile + '?sort=updated&direction=desc', host: row(profile + '/c0ffee', 1, 'sorted.js'),
   });
-  console.log('PASS phase2-rest: P1-5 search paging and save convergence');
+  await fixture(browser, mount, checkSpeculativeOrder);
+  await fixture(browser, mount, checkSpeculativeTruncate);
+  await fixture(browser, mount, checkSpeculativeSerialFallback);
+  await fixture(browser, mount, checkSpeculativeAbort);
+  console.log('PASS phase2-rest: P1-5 search, P1-3 host reuse and P1-4 speculative paging');
 };
+
+async function checkSpeculativeOrder({ page, serve, hold, open, card, count, arrival, calls }) {
+  const first = profile + '/aaa01';
+  const second = profile + '/bbb02';
+  const third = profile + '/ccc03';
+  serve(profile, row(first) + '<a rel="next" href="/tester?page=2">Older</a>');
+  const pageTwo = hold('/tester?page=2');
+  serve('/tester?page=3', row(third) + '');
+  serve(first, files(first, 'main.js'));
+  serve(second, files(second, 'second.js'));
+  serve(third, files(third, 'third.js'));
+  const pendingPages = Promise.all([arrival('/tester?page=2'), arrival('/tester?page=3')]);
+  await open();
+  await card(first).waitFor();
+  await pendingPages;
+  assert.equal(count('/tester?page=2'), 1);
+  assert.equal(count('/tester?page=3'), 1);
+  pageTwo(row(second) + '<a rel="next" href="/tester?page=3">Older</a>');
+  await card(second).waitFor();
+  await card(third).waitFor();
+  const paths = await page.locator('.card').evaluateAll(nodes => nodes.map(node => node.dataset.path));
+  assert.deepEqual(paths, [first, second, third]);
+  const pageTimes = calls.filter(call => /page=[23]/.test(call.path)).map(call => call.path);
+  assert.deepEqual(pageTimes.sort(), ['/tester?page=2', '/tester?page=3']);
+}
+
+async function checkSpeculativeTruncate({ page, serve, hold, open, card, count, arrival }) {
+  const first = profile + '/aaa01';
+  const second = profile + '/bbb02';
+  const ghost = profile + '/ddd04';
+  serve(profile, row(first) + '<a rel="next" href="/tester?page=2">Older</a>');
+  serve('/tester?page=2', row(second));
+  const pageThree = hold('/tester?page=3');
+  const aborted = page.waitForEvent('requestfailed', request =>
+    request.url() === origin + '/tester?page=3' && /ABORTED/.test(request.failure().errorText));
+  const pageThreeArrived = arrival('/tester?page=3');
+  await open();
+  await card(first).waitFor();
+  await pageThreeArrived;
+  await aborted;
+  pageThree(row(ghost));
+  await card(second).waitFor();
+  await page.waitForTimeout(200);
+  assert.equal(await card(ghost).count(), 0, 'A last page must discard the speculative later page');
+  assert.equal(count('/tester?page=3'), 1);
+}
+
+async function checkSpeculativeSerialFallback({ page, serve, open, card, count, arrival }) {
+  const first = profile + '/aaa01';
+  const second = profile + '/bbb02';
+  serve(profile, row(first) + '<a rel="next" href="/tester?page=2">Older</a>');
+  serve('/tester?page=2', { status: 429, headers: { 'Retry-After': '1' }, body: 'slow' });
+  const pageTwoArrived = arrival('/tester?page=2');
+  await open();
+  await card(first).waitFor();
+  await pageTwoArrived;
+  await page.locator('.scan-error').waitFor();
+  const afterLimit = count('/tester?page=3');
+  serve('/tester?page=2', row(second));
+  await page.locator('.scan-error button').click();
+  await card(second).waitFor();
+  assert.equal(count('/tester?page=3'), afterLimit, 'HTTP 429 must fall back to one-way serial paging');
+}
+
+async function checkSpeculativeAbort({ page, serve, hold, open, card, arrival }) {
+  const first = profile + '/aaa01';
+  serve(profile, row(first) + '<a rel="next" href="/tester?page=2">Older</a>');
+  serve(profile + '/starred', row('/other/ffff1', 1, 'star.js'));
+  hold('/tester?page=2');
+  hold('/tester?page=3');
+  const aborted = path => page.waitForEvent('requestfailed', request =>
+    request.url() === origin + path && /ABORTED/.test(request.failure().errorText));
+  const pendingPages = Promise.all([arrival('/tester?page=2'), arrival('/tester?page=3')]);
+  await open();
+  await card(first).waitFor();
+  await pendingPages;
+  await Promise.all([
+    aborted('/tester?page=2'),
+    aborted('/tester?page=3'),
+    page.getByRole('button', { name: '我的收藏', exact: true }).click(),
+  ]);
+  await card('/other/ffff1').waitFor();
+}
