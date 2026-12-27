@@ -317,13 +317,16 @@
       .slice(0, 10).map(line => line.textContent.trim()).join('\n');
     const preview = code || markdown || row.querySelector('.blob')?.textContent.trim().slice(0, 850) || '';
     const count = suffix => meta.querySelector('a[href$="' + suffix + '"]')?.textContent.trim().split(/\s+/)[0] || '0';
+    const previous = openedLanguages.get(normalizedPathname(path));
     const fileCount = Number.parseInt(meta.querySelector('a:has(.octicon-code-square)')?.textContent.trim(), 10) || 1;
+    const known = previous?.filenames.length === fileCount && previous.filenames.includes(filename) ? previous : null;
     return {
       ...summary, path, owner: match[1], filename,
       avatar: [...row.querySelectorAll('img.avatar, img.avatar-user')].find(img =>
         img.alt.toLowerCase() === '@' + match[1].toLowerCase())?.getAttribute('src'),
-      languages: [detectLanguage(filename, preview).name],
-      fileCount, enrichmentStatus: fileCount > 1 ? 'notRequested' : 'complete',
+      languages: known?.languages || [detectLanguage(filename, preview).name],
+      filenames: known?.filenames || [filename],
+      fileCount, enrichmentStatus: fileCount > 1 && !known ? 'notRequested' : 'complete',
       isPublic: !secretLabel(meta),
       date: meta.querySelector('relative-time')?.getAttribute('datetime'),
       preview,
@@ -356,11 +359,12 @@
   }
 
   function readListingFiles(item, doc) {
-    const files = nativePageFiles(doc, 32);
+    const files = nativePageFiles(doc, { listingOnly: true });
     if (!files.length) throw uiError(t(...listing.missingFiles));
     const languages = files.map(file => detectLanguage(file.name, file.visibleCode).name);
     const partial = files.length < item.fileCount;
     return {
+      filenames: [...new Set([item.filename, ...files.map(file => file.name)])],
       languages: [...new Set(partial ? [...item.languages, ...languages] : languages)],
       enrichmentStatus: partial ? 'partial' : 'complete',
       enrichmentError: partial ? t(...listing.missingFiles) : null,
@@ -368,6 +372,25 @@
   }
 
   const listingJobs = new WeakMap();
+  // Only names and language labels, never the detail, raw files or form tokens.
+  const openedLanguages = new Map();
+
+  function backfillLanguages(path, files) {
+    const key = normalizedPathname(path);
+    const summary = {
+      filenames: files.map(file => file.name),
+      languages: [...new Set(files.map(file => detectLanguage(file.name, file.content ?? file.visibleCode).name))],
+    };
+    if (!openedLanguages.has(key) && openedLanguages.size >= 200) openedLanguages.delete(openedLanguages.keys().next().value);
+    openedLanguages.set(key, summary);
+    const fill = item => {
+      if (normalizedPathname(item.path) !== key || item.fileCount > files.length) return;
+      listingJobs.get(item)?.controller.abort();
+      Object.assign(item, summary, { enrichmentStatus: 'complete', enrichmentError: null });
+    };
+    for (const entry of libraryCache.values()) entry.items.forEach(fill);
+    publicSearch?.byPath.forEach(fill);
+  }
 
   function enrichmentFailed(item) {
     return item.enrichmentStatus === 'failed' || item.enrichmentStatus === 'partial';
@@ -428,7 +451,56 @@
     }
   }
 
+  const firstBatchSize = 5;
+
+  // Decide after filtering and paging: newly visible cards get the next slots.
+  // Only issue a small batch so navigation never has to drain an entire index.
+  function planEnrichment(source, items, visible) {
+    if (!source || source.controller.signal.aborted || (source.seen && !source.seen.size)) return;
+    if (state.languages.length || libraryFilterQuery() || source.allLanguages) {
+      clearTimeout(source.idleTimer);
+      source.idleTimer = undefined;
+      enrichListingItems(source, items, { foreground: true });
+      return;
+    }
+    const busy = items.reduce((count, item) => count + Number(listingJobs.has(item)), 0);
+    if (busy >= 2 || !items.some(item => item.enrichmentStatus === 'notRequested')) return;
+    const first = Math.max(0, firstBatchSize - (source.issued || 0));
+    if (!first) {
+      if (source.baseStatus !== 'complete' || source.scanning || source.refineError || busy || listingDetails.limit < 4) return;
+      if (!source.continuing) {
+        source.idleTimer ??= setTimeout(() => {
+          source.idleTimer = undefined;
+          if (source !== currentListing() || !state.open || state.view !== 'library') return;
+          source.continuing = true;
+          renderLoadedLibrary();
+        }, 2000);
+        return;
+      }
+    }
+    const size = Math.min(first || 2, 2 - busy);
+    const batch = visible.filter(item => item.enrichmentStatus === 'notRequested').slice(0, size);
+    for (const item of items) {
+      if (batch.length >= size) break;
+      if (item.enrichmentStatus === 'notRequested' && !batch.includes(item)) batch.push(item);
+    }
+    source.issued = (source.issued || 0) + batch.length;
+    enrichListingItems(source, batch);
+  }
+
+  function requestAllLanguages() {
+    const source = currentListing();
+    if (!source || source.allLanguages || source.controller.signal.aborted) return;
+    source.allLanguages = true;
+    enrichListingItems(source, libraryItems(), { foreground: true });
+  }
+
   function abortListing(source) {
+    clearTimeout(source.idleTimer);
+    source.idleTimer = undefined;
+    source.continuing = false;
+    source.issued = 0;
+    source.allLanguages = false;
     source.controller.abort();
     // A refresh can retain the previous rows until the first page succeeds.
     for (const item of source.items || []) {
@@ -1877,6 +1949,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
   }
 
   function invalidateLibrary(scope) {
+    if (scope !== 'starred') openedLanguages.clear();
     for (const [source, entry] of libraryCache) {
       if (scope && source !== scope) continue;
       abortListing(entry);
@@ -1904,14 +1977,11 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
         const result = await readLibrary(path, scope, sort, signal);
         signal.throwIfAborted();
         if (!entry.seen.size) entry.items = [];
-        const added = [];
         for (const item of result.items) {
           if (entry.paths.has(item.path)) continue;
           entry.paths.add(item.path);
           entry.items.push(item);
-          added.push(item);
         }
-        enrichListingItems(entry, added);
         if (result.next && (result.next === path || entry.seen.has(result.next))) {
           throw uiError(t(...listing.repeatedPage));
         }
@@ -1934,6 +2004,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     const sort = scope === 'starred' ? state.starredSort : state.personalSort;
     let entry = libraryCache.get(scope);
     if (force || entry?.sort !== sort) {
+      if (force) openedLanguages.clear();
       reads.generation++;
       if (entry) abortListing(entry);
       entry = {
@@ -1943,7 +2014,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       libraryCache.set(scope, entry);
     } else {
       if (entry.controller.signal.aborted) entry.controller = new AbortController();
-      if (entry.seen.size) enrichListingItems(entry, entry.items, { resume });
+      if (resume && entry.seen.size) enrichListingItems(entry, entry.items.filter(enrichmentFailed), { resume });
     }
     if (entry.baseStatus !== 'reading' && entry.baseStatus !== 'complete') entry.promise = scanLibrary(entry);
     renderLoadedLibrary();
@@ -2091,10 +2162,9 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     request.error = '';
     renderPublicResults(request);
     try {
-      const result = await readPublicPage(request, page);
+      await readPublicPage(request, page);
       if (request !== publicSearch || request.activeLoad !== load) return;
       request.baseStatus = 'complete';
-      enrichListingItems(request, result.items);
     } catch (error) {
       if (request !== publicSearch || request.activeLoad !== load) return;
       request.error = errorMessage(error);
@@ -2280,8 +2350,10 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     query.addEventListener('compositionend', updateQuery);
     const refresh = iconButton('refresh', t('刷新结果', 'Refresh results'), () => {
       if (refreshingLibrary()) return;
-      if (usingPublicSearch()) void startPublicSearch(publicSearch?.page);
-      else void loadLibrary({ force: true });
+      if (usingPublicSearch()) {
+        openedLanguages.clear();
+        void startPublicSearch(publicSearch?.page);
+      } else void loadLibrary({ force: true });
     }, 'btn ghost icon refresh-button');
     refresh.id = 'library-refresh';
     search.append(icon('search'), query);
@@ -2582,7 +2654,14 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     options.id = 'language-list';
     options.setAttribute('role', 'group');
     attr(options, 'aria-label', t('编程语言选项', 'Language options'));
-    search.addEventListener('input', () => renderLanguageFacetOptions(options, search));
+    search.addEventListener('focus', requestAllLanguages);
+    search.addEventListener('input', () => {
+      requestAllLanguages();
+      renderLanguageFacetOptions(options, search);
+    });
+    if (!byLanguage) panel.addEventListener('toggle', () => {
+      if (panel.open && panel.isConnected) requestAllLanguages();
+    });
     const progress = element('div', 'language-progress');
     progress.id = 'language-facet-progress';
     body.append(search, progress, options);
@@ -2591,6 +2670,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       body.id = 'language-facet-body';
       const toggle = button('', () => {
         toggle.setAttribute('aria-expanded', String(toggle.getAttribute('aria-expanded') !== 'true'));
+        if (toggle.getAttribute('aria-expanded') === 'true') requestAllLanguages();
       }, 'btn language-panel-toggle dropdown-trigger');
       toggle.id = 'language-facet-toggle';
       toggle.setAttribute('aria-controls', body.id);
@@ -2704,9 +2784,16 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     if (container.hidden) return;
     container.classList.toggle('has-failures', failed > 0);
     container.append(element('span', '', t(...listing.progress(pending, failed))));
-    if (retryable.length) {
-      const retry = button(t(...(failed ? listing.retryAll : listing.load)), () => retryLanguages(source, retryable), 'btn retry-languages');
-      container.append(retry);
+    if (failed) {
+      container.append(button(t(...listing.retryAll), () => retryLanguages(source, retryable.filter(enrichmentFailed)), 'btn retry-languages'));
+    }
+    const rest = retryable.filter(item => item.enrichmentStatus === 'notRequested');
+    if (rest.length) {
+      container.append(button(t(...listing.load(rest.length)), () => {
+        if (source !== currentListing()) return;
+        source.allLanguages = true;
+        retryLanguages(source, rest);
+      }, 'btn load-languages' + (failed ? '' : ' retry-languages')));
     }
   }
 
@@ -2722,9 +2809,6 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     const visibility = remote ? 'all' : state.visibility;
     const refining = refiningPublicSearch();
     const items = libraryItems();
-    if (source && (state.languages.length || libraryFilterQuery())) {
-      enrichListingItems(source, items, { foreground: true });
-    }
     const scanning = refining && source && !source.error && (source.scanning || refineTimer !== undefined ||
       (!source.refineError && source.results.size < source.pages));
     const loading = !source || source.baseStatus === 'reading' || scanning;
@@ -2789,14 +2873,13 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
         if (item.enrichmentStatus === 'notRequested') retryable.push(item);
       }
       if (!words.length) return true;
-      const searchText = [item.title, item.filename, ...item.languages, ...item.tags.flatMap(tag => [tag, '#' + tag]), remote ? item.preview : '']
+      const searchText = [item.title, ...item.filenames, ...item.languages, ...item.tags.flatMap(tag => [tag, '#' + tag]), remote ? item.preview : '']
         .join(' ').toLowerCase();
       return words.every(word => searchText.includes(word) || item.languages.some(name => matchesLanguage(name, word)));
     });
     const searching = remote || words.length > 0;
     const uncertain = Boolean(pending || failed || (refining && publicSearch?.refineError));
     renderLanguageFacet(searching ? candidates : items, searching, Boolean(uncertain || loading || error), keepCards);
-    renderLanguageProgress(shadow.getElementById('language-facet-progress'), source, pending, failed, retryable);
     const matches = state.languages.length ? candidates.filter(item =>
       item.languages.some(language => state.languages.includes(language))) : candidates;
     const count = shadow.getElementById('library-count');
@@ -2808,6 +2891,9 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     const pages = serverPaging ? publicSearch?.pages || 1 : Math.max(1, Math.ceil(matches.length / pageSize));
     if (!serverPaging) state.page = Math.min(state.page, pages);
     const currentPage = serverPaging ? publicSearch?.page || 1 : state.page;
+    const visible = serverPaging ? matches : matches.slice((currentPage - 1) * pageSize, currentPage * pageSize);
+    planEnrichment(source, items, visible);
+    renderLanguageProgress(shadow.getElementById('language-facet-progress'), source, pending, failed, retryable);
 
     if (error || (refining && publicSearch?.refineError)) {
       const failure = error || publicSearch.refineError;
@@ -2828,7 +2914,6 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       results.insertBefore(progress, grid || null);
     }
     if (matches.length) {
-      const visible = serverPaging ? matches : matches.slice((currentPage - 1) * pageSize, currentPage * pageSize);
       const cards = grid || element('div', 'grid');
       updateLibraryCards(cards, visible);
       if (!grid) results.append(cards);
@@ -3452,21 +3537,49 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     if (publicSearch?.query !== state.publicQuery || publicSearch.sort !== state.publicSort) void startPublicSearch();
     else if (publicSearch.baseStatus === 'failed') void startPublicSearch(publicSearch.page, { reuse: true });
     else {
-      enrichListingItems(publicSearch, libraryItems(), { resume: true });
+      enrichListingItems(publicSearch, libraryItems().filter(enrichmentFailed), { resume: true });
       refinePublicResults();
       renderLoadedLibrary();
     }
   }
 
-  function nativePageFiles(doc, lineLimit = Infinity) {
+  // Stop traversal at the sample boundary. Reading textContent and slicing it
+  // afterwards would still materialize an entire oversized line.
+  function languageSample(section) {
+    const rows = document.createTreeWalker(section, NodeFilter.SHOW_ELEMENT, node => {
+      const line = node.classList.contains('blob-code-inner') ||
+        (node.classList.contains('blob-code') && !node.querySelector('.blob-code-inner'));
+      return line ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
+    });
+    let sample = '';
+    for (let index = 0; index < 32 && sample.length < languageSampleLimit; index++) {
+      const row = rows.nextNode();
+      if (!row) break;
+      if (index) sample += '\n';
+      const start = sample.length;
+      const text = document.createTreeWalker(row, NodeFilter.SHOW_TEXT);
+      while (sample.length < languageSampleLimit) {
+        const node = text.nextNode();
+        if (!node) break;
+        sample += node.substringData(0, languageSampleLimit - sample.length);
+      }
+      if (sample.length > start && sample.endsWith('\n')) sample = sample.slice(0, -1);
+    }
+    return sample;
+  }
+
+  function nativePageFiles(doc, { listingOnly = false } = {}) {
     return [...doc.querySelectorAll('.file:has(a[href*="/raw/"])')].map(section => {
       const link = section.querySelector('.file-info a[href^="#"]') || section.querySelector('.file-info a');
       const raw = section.querySelector('a[href*="/raw/"]').getAttribute('href');
       const name = link?.textContent.trim() || decodeURIComponent(sameSite(raw).pathname.split('/').at(-1));
+      if (listingOnly) {
+        const visibleCode = Object.hasOwn(ambiguousFormats, fileExtension(name)) ? languageSample(section) : '';
+        return { name, visibleCode };
+      }
       const markdown = section.querySelector('.markdown-body');
       const rows = section.querySelectorAll('.blob-code-inner, .blob-code:not(:has(.blob-code-inner))');
-      const visibleCode = Array.from({ length: Math.min(rows.length, lineLimit) }, (_, index) =>
-        rows[index].textContent.replace(/\n$/, '')).join('\n');
+      const visibleCode = Array.from(rows, row => row.textContent.replace(/\n$/, '')).join('\n');
       return { name, anchor: link?.getAttribute('href'), raw, markdown, visibleCode };
     });
   }
@@ -3576,6 +3689,9 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       }
       if (requestId !== state.detailRequest) return;
       if (!files.length) throw uiError(t('GitHub 未返回可查看的文件。', 'GitHub did not return any files to display.'));
+      if (!files.some(file => file.incomplete && !file.visibleCode && Object.hasOwn(ambiguousFormats, fileExtension(file.name)))) {
+        backfillLanguages(path, files);
+      }
       const detailsDescription = page.doc.querySelector('.gist-content [itemprop="about"], .gist-content .gist-description, .gist-description');
       const description = native?.description ?? detailsDescription?.textContent?.trim() ??
         item?.title ?? page.doc.querySelector('meta[property="og:title"]')?.content ?? '';

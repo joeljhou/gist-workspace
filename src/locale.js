@@ -29,7 +29,7 @@
     repeatedPage: ['GitHub 返回了重复的分页链接，列表尚未读取完整。', 'GitHub returned a repeated page link. Some Gists may be missing.'],
     retry: ['重试', 'Retry'],
     retryAll: ['重试失败项', 'Retry failed'],
-    load: ['补全语言', 'Load languages'],
+    load: count => [`补齐剩余 ${count} 条`, `Load ${count} remaining`],
     resume: ['继续加载', 'Resume loading'],
     progress(pending, failed) {
       return [

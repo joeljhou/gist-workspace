@@ -93,6 +93,17 @@ async function checkScheduling({ page, serve, hold, open, count, card, waitFor, 
   edit(503);
   otherEdit(503);
   releases.forEach(resolve => resolve(503));
+
+  // Close with three foreground reads and three more actually queued.
+  const next = paths.map(hold);
+  await page.getByRole('button', { name: '我的 Gist', exact: true }).click();
+  await card(shared).waitFor();
+  await waitFor(queued, () => page.locator('#library-query').fill('main'));
+  await page.locator('.card[data-enrichment-status="queued"]').first().waitFor();
+  await Promise.all([aborted(shared), aborted(second), aborted(queued),
+    page.locator('.gw-main[aria-pressed="true"]').click()]);
+  next.forEach(resolve => resolve(503));
+  assert.equal(count(fourth), 0);
 }
 
 async function checkReadErrors({ page, serve, open, card, calls, waitFor }) {
@@ -212,6 +223,152 @@ async function checkWrites({ page, serve, hold, open, card, waitFor, arrival, co
   await page.getByRole('button', { name: '放弃修改', exact: true }).click();
   await page.locator('.comment').getByText('verify me', { exact: true }).waitFor();
   assert.equal(await text.inputValue(), '');
+}
+
+function multiPage(serve, size) {
+  const paths = Array.from({ length: size }, (_, index) => profile + '/' + (0xace00 + index).toString(16));
+  serve(profile, paths.map(path => row(path)).join(''));
+  for (const path of paths) serve(path, files(path, 'main.js', path === paths.at(-1) ? 'deep.rs' : 'next.py'));
+  return paths;
+}
+
+async function checkBudget({ page, serve, hold, calls, open, arrival, progress }) {
+  const paths = multiPage(serve, 18);
+  const requests = () => calls.filter(call => paths.includes(call.path));
+  const initial = paths.slice(0, 2).map(hold);
+  const tail = paths.slice(15, 17).map(hold);
+  await Promise.all([arrival(paths[0]), arrival(paths[1]), open()]);
+  await page.locator('#page-2').click();
+  initial.forEach(resolve => resolve(files(paths[0], 'main.js', 'next.py')));
+  await progress.getByText('语言 · 待补全 13 条', { exact: true }).waitFor();
+  const settled = performance.now();
+  assert.deepEqual(requests().map(call => call.path).sort(), [...paths.slice(0, 2), ...paths.slice(12, 15)]);
+  await Promise.all([arrival(paths[15]), arrival(paths[16])]);
+  const delay = requests()[5].time - settled;
+  assert(delay >= 1700 && delay < 4000, 'Idle delay after the first five: ' + delay);
+  assert.equal(requests().length, 7, 'Resume with at most two transports');
+  tail.forEach(resolve => resolve(files(paths[0], 'main.js', 'next.py')));
+  await progress.waitFor({ state: 'detached' });
+  assert.equal(requests().length, 18);
+  console.log('PASS listing: 5 initial, 2 background, idle delay (ms)', Math.round(delay));
+}
+
+async function checkPaused({ page, serve, open, progress, count }) {
+  const paths = multiPage(serve, 9);
+  serve(paths[0], 503);
+  serve(paths[1], 503);
+  await open();
+  const resume = progress.getByRole('button', { name: '补齐剩余 4 条', exact: true });
+  await progress.getByText('语言 · 待补全 4 条，失败 2 条', { exact: true }).waitFor();
+  await page.waitForTimeout(2250);
+  assert.deepEqual(paths.map(count), [1, 1, 1, 1, 1, 0, 0, 0, 0]);
+  await resume.click();
+  await progress.getByText('语言 · 失败 2 条', { exact: true }).waitFor();
+  assert.deepEqual(paths.map(count), paths.map(() => 1));
+}
+
+async function checkFullScan({ page, serve, hold, open, count, arrival, card, language, progress }, trigger) {
+  const paths = multiPage(serve, 10);
+  const pending = paths.slice(0, 3).map(hold);
+  await Promise.all([arrival(paths[0]), arrival(paths[1]), open()]);
+  const promoted = arrival(paths[2]);
+  if (trigger === 'query') await page.locator('#library-query').fill('deep.rs');
+  else {
+    await page.locator('#language-facet-label').click();
+    if (trigger === 'language') await page.locator('#language-list input[data-language="Rust"]').check();
+  }
+  await promoted;
+  assert.deepEqual(paths.map(count), [1, 1, 1, 0, 0, 0, 0, 0, 0, 0]);
+  assert.equal(await page.locator('#library-results .empty').count(), 0);
+  pending.forEach((resolve, index) => resolve(files(paths[index], 'main.js', 'next.py')));
+  await language(paths.at(-1), 'Rust').waitFor();
+  assert.equal(await card(paths.at(-1)).count(), 1);
+  assert.equal(await page.locator('.card').count(), trigger === 'counts' ? 10 : 1);
+  assert.equal(await progress.count(), 0);
+  assert.deepEqual(paths.map(count), paths.map(() => 1));
+}
+
+async function checkBackfill({ page, serve, hold, open, count, arrival, card, language }) {
+  const paths = multiPage(serve, 8);
+  const target = paths.at(-1);
+  const pending = paths.slice(0, 2).map(hold);
+  serve(target + '/edit', editForm(target, 'main.js', 'matlab-demo.m').replaceAll('>42<', '>% MATLAB<'));
+  serve(profile + '/starred', row(target));
+  serve('/search?q=demo', row(target));
+  await Promise.all([arrival(paths[0]), arrival(paths[1]), open()]);
+  assert.equal(count(target), 0);
+  await card(target).locator('.card-title').click();
+  await page.locator('.detail-editor').waitFor();
+  await page.locator('.back').click();
+  await language(target, 'MATLAB').waitFor();
+  await page.getByRole('button', { name: '我的收藏', exact: true }).click();
+  await language(target, 'MATLAB').waitFor();
+  pending.forEach(resolve => resolve(503));
+  await page.getByRole('button', { name: '代码库', exact: true }).click();
+  await page.locator('#library-query').fill('demo');
+  await page.locator('#discover-gist').click();
+  await language(target, 'MATLAB').waitFor();
+  assert.equal(count(target), 1, 'Reuse full detail languages on all three sources');
+}
+
+async function checkSamples({ page, serve, open, card }) {
+  // Count actual body text accesses in the userscript and MV3 isolated worlds.
+  const cdp = await page.context().newCDPSession(page);
+  const contexts = [];
+  cdp.on('Runtime.executionContextCreated', ({ context }) => contexts.push(context.id));
+  await cdp.send('Runtime.enable');
+  const evaluate = async expression => Promise.all(contexts.map(async contextId => {
+    const { result } = await cdp.send('Runtime.evaluate', { expression, contextId, returnByValue: true });
+    return result.value;
+  }));
+  await evaluate('(' + function instrument() {
+    const stats = window.sampleStats = {};
+    const track = (node, chars) => {
+      const name = node.closest?.('[data-sample]')?.dataset.sample;
+      if (!name) return;
+      const entry = stats[name] ||= { reads: 0, chars: 0 };
+      entry.reads++;
+      entry.chars += chars;
+    };
+    const content = Object.getOwnPropertyDescriptor(Node.prototype, 'textContent');
+    Object.defineProperty(Node.prototype, 'textContent', { ...content, get() {
+      const text = content.get.call(this);
+      if (this.classList?.contains('blob-code-inner')) track(this, text.length);
+      return text;
+    } });
+    const substring = CharacterData.prototype.substringData;
+    CharacterData.prototype.substringData = function (...args) {
+      const text = substring.apply(this, args);
+      track(this.parentElement, text.length);
+      return text;
+    };
+  } + ')()');
+  const path = profile + '/beef0';
+  const samples = {
+    'large.js': ['x'.repeat(100000)],
+    'matlab-demo.m': [...Array(31).fill(' '), '% demo', '@interface Invalid'],
+    'schema.sql': ['CREATE TABLE t(id INT AUTO_INCREMENT)'],
+    'vector.h': ['std::vector'],
+    'locale.ts': ['&lt;TS version="2.1"&gt;'],
+    'logic.v': ['always_ff @(posedge clk)'],
+    'long.h': [' '.repeat(8192) + 'std::vector'],
+  };
+  serve(profile, row(path, Object.keys(samples).length));
+  serve(path, Object.entries(samples).map(([name, lines]) =>
+    files(path, name).replace('<div class="blob-code-inner">42</div>', '<section data-sample="' + name + '">' +
+      lines.map(line => '<div class="blob-code-inner">' + line + '</div>').join('') + '</section>')).join(''));
+  await open();
+  await card(path).locator('.chip-toggle').click();
+  assert.deepEqual(await card(path).locator('.language').allTextContents(),
+    ['JavaScript', 'MATLAB', 'MySQL', 'C++', 'XML', 'SystemVerilog', 'C']);
+  const stats = Object.assign({}, ...await evaluate('window.sampleStats'));
+  assert.equal(stats['large.js'], undefined, 'Do not read unambiguous bodies');
+  assert.equal(stats['matlab-demo.m'].reads, 32);
+  assert.equal(stats['long.h'].chars, 8192);
+  for (const name of Object.keys(samples).slice(1)) {
+    assert(stats[name].reads <= 32 && stats[name].chars <= 8192, name);
+  }
+  await cdp.detach();
 }
 
 async function checkRecovery({ page, serve, hold, count, card, language, open, refresh, progress, waitFor }) {
@@ -492,6 +649,13 @@ async function checkSlowNetwork({ page, serve, hold, calls, card, open, refresh,
 }
 
 module.exports = async function checkListing(browser, mount) {
+  await fixture(browser, mount, checkSamples);
+  await fixture(browser, mount, checkBudget);
+  await fixture(browser, mount, checkPaused);
+  for (const trigger of ['query', 'language', 'counts']) {
+    await fixture(browser, mount, context => checkFullScan(context, trigger));
+  }
+  await fixture(browser, mount, checkBackfill);
   await fixture(browser, mount, checkScheduling);
   await fixture(browser, mount, checkReadErrors);
   for (const mode of ['list', 'display', 'edit', 'enrichment', 'search', 'subscription', 'host']) {
