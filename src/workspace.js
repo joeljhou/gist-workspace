@@ -384,31 +384,29 @@
     state.draftFromNative = false;
   }
 
-  function activeLogin() {
-    return (document.querySelector('meta[name="user-login"]')?.content || login || '').toLowerCase();
-  }
-
   function commentDraftKey(path) {
     return path ? normalizedPathname(path) : '';
   }
 
-  function createCommentDraft(path = '', account = activeLogin()) {
+  function createCommentDraft(path, account) {
     return {
       login: account,
       path: commentDraftKey(path),
       body: '',
+      revision: 0,
+      posting: false,
       uploading: false,
       status: null,
       update: undefined,
     };
   }
 
-  function matchesCommentDraft(draft, path, account = activeLogin()) {
-    return Boolean(draft && path && draft.login === account && draft.path === commentDraftKey(path));
+  function matchesCommentDraft(draft, path, account) {
+    return Boolean(draft && path && account && draft.login === account && draft.path === commentDraftKey(path));
   }
 
   function hasCommentDraftData(draft) {
-    return Boolean(draft && (draft.body || draft.uploading || draft.status));
+    return Boolean(draft && (draft.body || draft.posting || draft.uploading || draft.status));
   }
 
   function detachCommentDraft() {
@@ -1580,12 +1578,11 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       state.view = state.detail ? 'detail' : 'library';
       state.selection = state.detail ? state.previousSelection : 0;
     }
-    const keepCommentDraft = samePage && state.detail?.path &&
-      matchesCommentDraft(state.commentDraft, state.detail.path, state.detail.viewerLogin || activeLogin()) &&
+    const keepCommentDraft = samePage && state.commentDraft?.path === commentDraftKey(state.detail?.path) &&
       hasCommentDraftData(state.commentDraft);
     if (keepCommentDraft) detachCommentDraft();
     else clearCommentDraft();
-    state.detail = samePage && state.detail?.path ? { path: state.detail.path, viewerLogin: state.detail.viewerLogin || activeLogin() } : null;
+    state.detail = samePage && state.detail?.path ? { path: state.detail.path } : null;
     rememberWorkspaceEntry(null);
     restoreTabIdentity?.();
     restoreTabIdentity = undefined;
@@ -3207,10 +3204,11 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     const sameDetail = Boolean(state.detail?.path && commentDraftKey(state.detail.path) === commentDraftKey(path));
     clearDraft();
     state.selection = selection;
-    if (!sameDetail) state.markdownView = false;
-    if (!sameDetail || !matchesCommentDraft(state.commentDraft, path)) {
+    // The host page can outlive a login change. Keep same-path data unbound until
+    // the latest detail (including any raw file reads) confirms its viewer.
+    if (!sameDetail) {
+      state.markdownView = false;
       clearCommentDraft();
-      state.commentDraft = createCommentDraft(path);
     }
     state.detail = { path, pending: true, openInEditor: edit };
     state.view = 'detail';
@@ -3218,12 +3216,6 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     try {
       const [native, page] = await Promise.all([editable ? getNativeForm(path) : null, requestPage(path)]);
       if (requestId !== state.detailRequest) return;
-      const pageLogin = page.doc.querySelector('meta[name="user-login"]')?.content?.toLowerCase() || '';
-      const viewerLogin = pageLogin || activeLogin();
-      if (!matchesCommentDraft(state.commentDraft, path, viewerLogin)) {
-        clearCommentDraft();
-        state.commentDraft = createCommentDraft(path, viewerLogin);
-      }
       const publicFiles = nativePageFiles(page.doc);
       let files;
       if (native) {
@@ -3249,6 +3241,8 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
         item?.title ?? page.doc.querySelector('meta[property="og:title"]')?.content ?? '';
       const summary = readDescription(description);
       const header = page.doc.querySelector('.gisthead') || page.doc.querySelector('main') || page.doc;
+      const viewerLogin = commentDraftKey(page.url.pathname) === commentDraftKey(path)
+        ? page.doc.querySelector('meta[name="user-login"]')?.content.trim().toLowerCase() : '';
       state.detail = {
         ...summary, path, owner, editable, viewerLogin,
         original: native && fingerprint(native), files,
@@ -3258,6 +3252,9 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
         actions: articleActions(page.doc, path, owner),
         comments: currentComments(page.doc),
       };
+      if (state.commentDraft && viewerLogin && !matchesCommentDraft(state.commentDraft, path, viewerLogin)) {
+        clearCommentDraft();
+      }
       if (hash.startsWith('#file-')) {
         const anchor = hash.replace(/-L\d+(?:-L\d+)?$/i, '');
         const file = files.findIndex(file => file.anchor === hash || file.anchor === anchor);
@@ -3276,6 +3273,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     }
     render();
     if (/^#(?:comments|gistcomment-\d+)$/.test(hash)) shadow.getElementById('gist-comments')?.scrollIntoView();
+    return state.detail;
   }
 
   async function readSubscription(item) {
@@ -3294,10 +3292,16 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     }
   }
 
-  async function postNativeForm(form, values = {}) {
-    const body = new URLSearchParams(new FormData(form));
-    for (const [name, value] of Object.entries(values)) body.set(name, value);
-    const response = await fetch(sameSite(form.getAttribute('action')), {
+  function nativeFormRequest(form) {
+    return { url: sameSite(form.getAttribute('action')), body: new URLSearchParams(new FormData(form)) };
+  }
+
+  function postNativeForm(form) {
+    return postFormRequest(nativeFormRequest(form));
+  }
+
+  async function postFormRequest({ url, body }) {
+    const response = await fetch(url, {
       method: 'POST', body, mode: 'same-origin', credentials: 'same-origin',
       headers: { Accept: 'text/html' }, signal: AbortSignal.timeout(20000),
     });
@@ -3305,16 +3309,13 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     return response;
   }
 
-  async function runAction(item, form, { message, values, verify } = {}) {
+  async function runAction(item, form, { message, verify } = {}) {
     if (!form || state.actionPending) return false;
     state.actionPending = true;
     const selection = state.selection;
     try {
-      await postNativeForm(form, values);
+      await postNativeForm(form);
       if (state.detail === item) {
-        if (values?.['comment[body]']) {
-          clearCommentDraft();
-        }
         await openDetail(item.path, null, { selection });
         if (verify && !verify(state.detail)) throw uiError(t('GitHub 返回的状态未更新，请到 GitHub 原页面确认。', 'GitHub did not reflect the change. Check the original Gist.'));
       }
@@ -3803,11 +3804,9 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
   }
 
   async function attachCommentFiles(draft, settings, files, selectionStart, selectionEnd) {
-    if (!files.length || draft.uploading) return;
     const original = draft.body;
-    draft.uploading = true;
-    draft.status = { kind: 'uploading' };
-    if (state.commentDraft === draft) draft.update?.();
+    // As with comment submission, start fetch outside the form event's stack.
+    await Promise.resolve();
     const links = [];
     const errors = [];
     for (const file of files) {
@@ -3831,17 +3830,52 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     if (state.commentDraft === draft) draft.update?.(caret);
   }
 
+  // Keep the POST independent of the mounted form. The draft can survive a
+  // remount, but only the initiating detail may refresh, scroll or show a toast.
+  async function postComment(draft) {
+    const { path, viewerLogin } = state.detail;
+    const { detailRequest, selection } = state;
+    const count = state.detail.comments.length;
+    const { revision } = draft;
+    state.actionPending = true;
+    try {
+      const request = nativeFormRequest(state.detail.actions.comment);
+      request.body.set('comment[body]', draft.body);
+      // Chromium retains the current event target in fetch's pending error stack.
+      // Let the submit listener return before starting the network request.
+      await Promise.resolve();
+      await postFormRequest(request);
+      if (state.commentDraft !== draft || draft.revision !== revision || !matchesCommentDraft(draft, path, viewerLogin)) return;
+      if (draft.update) {
+        draft.body = '';
+        draft.status = null;
+      } else clearCommentDraft();
+      if (state.detailRequest !== detailRequest) return;
+      const next = await openDetail(path, null, { selection });
+      if (!next || next !== state.detail || next.viewerLogin !== viewerLogin) return;
+      inform(next.comments.length > count ? t('评论已发表', 'Comment posted') :
+        t('GitHub 返回的状态未更新，请到 GitHub 原页面确认。', 'GitHub did not reflect the change. Check the original Gist.'));
+      shadow.getElementById('gist-comments')?.scrollIntoView();
+    } catch (error) {
+      if (state.detailRequest === detailRequest) inform(errorMessage(error));
+    } finally {
+      state.actionPending = false;
+      draft.posting = false;
+      if (state.commentDraft === draft) draft.update?.();
+    }
+  }
+
   function commentComposer(item) {
-    const draftAccount = item.viewerLogin || activeLogin();
-    const draft = matchesCommentDraft(state.commentDraft, item.path, draftAccount)
-      ? state.commentDraft
-      : (state.commentDraft = createCommentDraft(item.path, draftAccount));
+    if (!matchesCommentDraft(state.commentDraft, item.path, item.viewerLogin)) {
+      state.commentDraft = createCommentDraft(item.path, item.viewerLogin);
+    }
+    const draft = state.commentDraft;
     const form = element('form', 'comment-form');
     const area = element('textarea');
     attr(area, 'placeholder', t('发表评论，支持 Markdown', 'Write a comment using Markdown'));
     attr(area, 'aria-label', t('评论内容', 'Comment body'));
     const controls = element('div', 'comment-controls');
-    const send = element('button', 'btn primary', t('发表评论', 'Post comment'));
+    const send = element('button', 'btn primary');
     send.type = 'submit';
     const settings = commentUploadSettings(item.actions.comment);
     const status = element('span', 'hint');
@@ -3852,10 +3886,16 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     picker.hidden = true;
     const choose = button(t('添加附件', 'Add attachment'), () => picker.click(), 'btn ghost');
     let renderedStatus = Symbol();
+    let renderedPosting;
 
     function update(caret) {
       if (area.value !== draft.body) area.value = draft.body;
-      send.disabled = !draft.body.trim() || area.readOnly || draft.uploading;
+      if (renderedPosting !== draft.posting) {
+        renderedPosting = draft.posting;
+        if (!draft.posting) area.readOnly = false;
+        setText(send, draft.posting ? t('正在发表…', 'Posting…') : t('发表评论', 'Post comment'));
+      }
+      send.disabled = !draft.body.trim() || draft.posting || draft.uploading;
       choose.disabled = area.readOnly || draft.uploading;
       if (renderedStatus !== draft.status) {
         renderedStatus = draft.status;
@@ -3865,7 +3905,11 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     }
 
     function startAttach(files) {
-      if (!files.length || draft.uploading || area.readOnly) return;
+      if (!form.isConnected || !files.length || draft.uploading || area.readOnly) return;
+      draft.revision++;
+      draft.uploading = true;
+      draft.status = { kind: 'uploading' };
+      update();
       void attachCommentFiles(draft, settings, files, area.selectionStart, area.selectionEnd);
     }
 
@@ -3894,27 +3938,21 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     }
     controls.append(send);
     area.addEventListener('input', () => {
+      if (!form.isConnected) return;
       draft.body = area.value;
+      draft.revision++;
       update();
     });
     form.append(area, controls);
-    form.addEventListener('submit', async event => {
+    form.addEventListener('submit', event => {
       event.preventDefault();
-      if (!draft.body.trim() || state.actionPending || draft.uploading) return;
+      if (!form.isConnected || state.commentDraft !== draft || state.actionPending) return;
+      if (!draft.body.trim() || draft.posting || draft.uploading) return;
+      draft.posting = true;
+      // A remounted form may start a new revision while this submission settles.
       area.readOnly = true;
-      setText(send, t('正在发表…', 'Posting…'));
       update();
-      await runAction(item, item.actions.comment, {
-        values: { 'comment[body]': draft.body },
-        message: t('评论已发表', 'Comment posted'),
-        verify: next => next.comments && next.comments.length > item.comments.length,
-      });
-      if (form.isConnected) {
-        area.readOnly = false;
-        setText(send, t('发表评论', 'Post comment'));
-        update();
-      }
-      shadow.getElementById('gist-comments')?.scrollIntoView();
+      void postComment(draft);
     });
     draft.update = update;
     update();
@@ -3922,7 +3960,8 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
   }
 
   function renderComments(item) {
-    if (!item.actions.comment && !item.comments.length) return null;
+    const canComment = item.viewerLogin && item.actions.comment;
+    if (!canComment && !item.comments.length) return null;
     const section = element('section', 'surface-panel gist-comments');
     section.id = 'gist-comments';
     const heading = element('div', 'comment-heading');
@@ -3940,7 +3979,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       article.append(user, trustedMarkup(comment.body, true));
       section.append(article);
     }
-    if (item.actions.comment) section.append(commentComposer(item));
+    if (canComment) section.append(commentComposer(item));
     return section;
   }
 

@@ -1,6 +1,7 @@
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const { chromium } = require(process.env.GIST_PLAYWRIGHT || 'playwright');
+const checkCommentRaces = require('./comment-races.cjs');
 
 const userscriptPath = path.join(__dirname, '../dist/gist-workspace.user.js');
 const deletedHelperText = '隐藏后，可在扩展或油猴菜单中选择「显示 Gist 悬浮球」。';
@@ -380,6 +381,7 @@ async function run() {
 
     assert.deepEqual(errors, []);
     await checkCommentDraftLifecycle(browser);
+    await checkCommentRaces(browser, page => mountUserscript(page, [['locale', 'zh-CN']]));
     console.log('PASS userscript: English detection, GM menu updates, unified control panel, orb visibility sync, draft fidelity, live confirmation, native title restoration, comment draft lifecycle/GC and bidirectional URL routing.');
   } finally {
     await browser.close();
