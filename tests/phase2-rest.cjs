@@ -30,6 +30,13 @@ const displayPage = (path, description, ...names) =>
     <div class="gist-description">${description}</div>
     <a href="${path}/edit">Edit</a></div>${files(path, ...names)}
     <form method="post" action="${path}/star">${token}</form>`;
+const commentForm = path => `<form method="post" action="${path}/comments">${token}
+  <textarea name="comment[body]"></textarea></form>`;
+const shaFiles = (path, sha, ...names) => names.map(name => {
+  const [filename, code] = Array.isArray(name) ? name : [name, '42'];
+  return `<div class="file"><div class="file-info"><a href="#file-${filename}">${filename}</a></div>
+    <a href="${path}/raw/${sha}/${filename}">Raw</a><div class="blob-code-inner">${code}</div></div>`;
+}).join('');
 
 async function fixture(browser, mount, run, { host = '', start = profile } = {}) {
   const page = await browser.newPage();
@@ -331,7 +338,28 @@ module.exports = async function checkPhase2Rest(browser, mount) {
   await fixture(browser, mount, checkSpeculativeTruncate);
   await fixture(browser, mount, checkSpeculativeSerialFallback);
   await fixture(browser, mount, checkSpeculativeAbort);
-  console.log('PASS phase2-rest: P1-5 search, P1-3 host reuse and P1-4 speculative paging');
+  await fixture(browser, mount, checkHostSaveRevalidates, {
+    start: profile, host: row(profile + '/c0ffee', 1, 'main.js', false, 'Old Host Title'),
+  });
+  await fixture(browser, mount, checkOwnedCacheGone);
+  await fixture(browser, mount, checkOtherCacheGone, { start: '/other/c0ffee12' });
+  await fixture(browser, mount, checkEditGistCloseRace, { start: profile + '/c0ffee' });
+  await fixture(browser, mount, checkEditGistShrinkFiles);
+  await fixture(browser, mount, checkBackgroundRawKeepsCommentFocus, { start: '/other/c0ffee12' });
+  await fixture(browser, mount, checkColdOpenKeepsScroll);
+  await fixture(browser, mount, context => checkHostSinceSkip(context), {
+    start: profile + '?since=2025-01-01', host: row(profile + '/c0ffee', 1, 'since.js', false, 'Since card'),
+  });
+  await fixture(browser, mount, checkHostSearchLanguageSkip, {
+    start: '/search?q=demo&l=Python', host: `<h2>1 gist result</h2>` + row('/other/abcd2', 1, 'py-only.js'),
+  });
+  await fixture(browser, mount, checkOtherCacheRawSha, { start: '/other/c0ffee12' });
+  await fixture(browser, mount, checkFailedRawRemainingCount, { start: '/other/c0ffee12' });
+  await fixture(browser, mount, checkPublicSearchDirtyRevalidate);
+  await fixture(browser, mount, checkEditBeforeDisplayHidesSecret);
+  await fixture(browser, mount, checkSlowPageFallsBackToSerial);
+  await fixture(browser, mount, checkRateLimitReportsImmediately);
+  console.log('PASS phase2-rest: P1-5 search, P1-3 host reuse, P1-4 speculative paging and blind-review repairs');
 };
 
 async function checkSpeculativeOrder({ page, serve, hold, open, card, count, arrival, calls }) {
@@ -415,4 +443,301 @@ async function checkSpeculativeAbort({ page, serve, hold, open, card, arrival })
     page.getByRole('button', { name: '我的收藏', exact: true }).click(),
   ]);
   await card('/other/ffff1').waitFor();
+}
+
+async function checkHostSaveRevalidates({ page, serve, open, card, count }) {
+  const path = profile + '/c0ffee';
+  serve(profile, row(path, 1, 'main.js', false, 'Old Host Title'));
+  serve(path, displayPage(path, 'Old Host Title', 'main.js'));
+  serve(path + '/edit', editForm(path, 'Old Host Title', 'main.js'));
+  serve('POST ' + path, displayPage(path, 'Saved New Title', ['main.js', 'saved()']));
+  await open();
+  await card(path).getByText('Old Host Title').waitFor();
+  assert.equal(count(profile), 0, 'Host first screen must reuse the profile DOM');
+  await card(path).locator('.card-title').click();
+  await page.locator('.detail-editor').waitFor();
+  await page.getByRole('button', { name: '编辑', exact: true }).click();
+  await page.getByRole('button', { name: '保存修改', exact: true }).waitFor();
+  serve(path, displayPage(path, 'Saved New Title', ['main.js', 'saved()']));
+  serve(profile, row(path, 1, 'main.js', false, 'Saved New Title'));
+  await page.locator('.editor-input').fill('saved()');
+  await page.getByRole('button', { name: '保存修改', exact: true }).click();
+  await page.getByText('已保存到 GitHub Gist', { exact: true }).waitFor();
+  const beforeBack = count(profile);
+  await page.locator('.back').click();
+  await card(path).getByText('Saved New Title').waitFor();
+  assert(count(profile) > beforeBack, 'Returning after save must revalidate the library over the network');
+  assert.equal(await card(path).getByText('Old Host Title').count(), 0, 'Stale host DOM must not roll back the saved title');
+}
+
+async function checkOwnedCacheGone({ page, serve, open, card }) {
+  const path = profile + '/c0ffee';
+  serve(profile, row(path, 1, 'main.js', false, 'Cached title'));
+  serve(path, displayPage(path, 'Cached title', ['main.js', 'CACHED_SOURCE']));
+  serve(path + '/edit', editForm(path, 'Cached title', ['main.js', 'CACHED_SOURCE']));
+  await open();
+  await card(path).locator('.card-title').click();
+  await page.locator('.detail-source').filter({ hasText: 'CACHED_SOURCE' }).waitFor();
+  await page.locator('.back').click();
+  await card(path).waitFor();
+  serve(path, 404);
+  serve(path + '/edit', 404);
+  await card(path).locator('.card-title').click();
+  await page.locator('.retry-display').waitFor();
+  await page.locator('.notice[role="alert"]').waitFor();
+  assert.equal(await page.locator('.detail-source').filter({ hasText: 'CACHED_SOURCE' }).count(), 0);
+  assert.equal(await page.getByText('正在读取操作和评论…', { exact: true }).count(), 0);
+}
+
+async function checkOtherCacheGone({ page, serve, open, close }) {
+  const path = '/other/c0ffee12';
+  serve(path, files(path, ['main.js', 'OTHER_CACHED']) + commentForm(path));
+  serve(path + '/raw/main.js', { contentType: 'text/plain', body: 'OTHER_CACHED' });
+  await open();
+  await page.locator('.detail-source').filter({ hasText: 'OTHER_CACHED' }).waitFor();
+  await close();
+  serve(path, 404);
+  await open();
+  await page.locator('.retry-display').waitFor();
+  await page.locator('.notice[role="alert"]').waitFor();
+  assert.equal(await page.locator('.detail-source').filter({ hasText: 'OTHER_CACHED' }).count(), 0);
+  assert.equal(await page.getByText('正在读取操作和评论…', { exact: true }).count(), 0);
+}
+
+async function checkEditGistCloseRace({ page, serve, hold, open, close }) {
+  const path = profile + '/c0ffee';
+  serve(path, displayPage(path, 'Edit race', 'main.js'));
+  serve(path + '/edit', editForm(path, 'Edit race', 'main.js'));
+  serve(profile, row(path));
+  await open();
+  await page.locator('.detail-editor').waitFor();
+  await page.getByLabel('更多 Gist 操作', { exact: true }).waitFor();
+  await close();
+  const releaseEdit = hold(path + '/edit');
+  await open();
+  await page.locator('.detail-editor').waitFor();
+  await page.getByRole('button', { name: '编辑', exact: true }).click();
+  await close();
+  releaseEdit(editForm(path, 'Edit race', 'main.js'));
+  await page.waitForTimeout(250);
+  const closed = await page.evaluate(() => {
+    const root = document.querySelector('#gist-workspace-extension').shadowRoot;
+    return {
+      dialogOpen: Boolean(root.querySelector('dialog[open]')),
+      editor: Boolean(root.querySelector('.editor-input')),
+      mainChildren: root.querySelector('main').childElementCount,
+    };
+  });
+  assert.equal(closed.dialogOpen, false);
+  assert.equal(closed.editor, false);
+  assert.equal(closed.mainChildren, 0);
+}
+
+async function checkEditGistShrinkFiles({ page, serve, hold, open, card }) {
+  const path = profile + '/c0ffee';
+  serve(profile, row(path, 2, 'one.js'));
+  serve(path, displayPage(path, 'Two files', 'one.js', 'two.js'));
+  serve(path + '/edit', editForm(path, 'Two files', 'one.js', 'two.js'));
+  await open();
+  await card(path).locator('.card-title').click();
+  await page.getByRole('button', { name: 'two.js', exact: true }).click();
+  await page.locator('.back').click();
+  await card(path).waitFor();
+  const releaseDisplay = hold(path);
+  const releaseEdit = hold(path + '/edit');
+  await card(path).locator('.card-title').click();
+  await page.getByRole('button', { name: 'two.js', exact: true }).click();
+  await page.getByRole('button', { name: '编辑', exact: true }).click();
+  releaseEdit(editForm(path, 'One file', 'one.js'));
+  releaseDisplay(displayPage(path, 'One file', 'one.js'));
+  await page.getByRole('button', { name: '保存修改', exact: true }).waitFor();
+  assert.equal(await page.locator('.editor-input').count(), 1);
+  assert.equal(await page.getByText('GitHub 返回了无效的响应，请重试。', { exact: true }).count(), 0);
+}
+
+async function checkBackgroundRawKeepsCommentFocus({ page, serve, hold, open }) {
+  const path = '/other/c0ffee12';
+  serve(path, files(path, ['f0.js', 'VISIBLE_0'], ['f1.js', 'VISIBLE_1'], ['f2.js', 'VISIBLE_2']) + commentForm(path));
+  serve(path + '/raw/f0.js', { contentType: 'text/plain', body: 'RAW_0' });
+  const releaseOne = hold(path + '/raw/f1.js');
+  const releaseTwo = hold(path + '/raw/f2.js');
+  await open();
+  await page.locator('.detail-source').filter({ hasText: 'RAW_0' }).waitFor();
+  const comment = page.locator('.comment-form textarea');
+  await comment.click();
+  await comment.fill('keep focus');
+  assert.equal(await page.evaluate(() => document.querySelector('#gist-workspace-extension').shadowRoot.activeElement?.tagName), 'TEXTAREA');
+  releaseOne({ contentType: 'text/plain', body: 'RAW_1' });
+  releaseTwo({ contentType: 'text/plain', body: 'RAW_2' });
+  await page.waitForTimeout(250);
+  assert.equal(await page.evaluate(() => document.querySelector('#gist-workspace-extension').shadowRoot.activeElement?.tagName), 'TEXTAREA');
+  assert.equal(await comment.inputValue(), 'keep focus');
+}
+
+async function checkColdOpenKeepsScroll({ page, serve, hold, open, card }) {
+  const path = profile + '/c0ffee';
+  const long = Array.from({ length: 80 }, (_, index) => 'scroll-line-' + index).join('\n');
+  serve(profile, row(path));
+  serve(path + '/edit', editForm(path, 'Scroll gist', ['main.js', long]));
+  const releaseDisplay = hold(path);
+  await open();
+  await card(path).locator('.card-title').click();
+  await page.locator('.detail-editor').waitFor();
+  await page.locator('.pending').filter({ hasText: '正在读取操作和评论…' }).waitFor();
+  const scrolledTo = await page.evaluate(() => {
+    const root = document.querySelector('#gist-workspace-extension').shadowRoot;
+    const dialog = root.querySelector('dialog');
+    dialog.scrollTop = 240;
+    const main = root.querySelector('main');
+    window.__mainRebuilds = 0;
+    new MutationObserver(() => { window.__mainRebuilds++; }).observe(main, { childList: true });
+    return dialog.scrollTop;
+  });
+  assert(scrolledTo > 0, 'Cold open must be tall enough to scroll after /edit paints');
+  releaseDisplay(displayPage(path, 'Scroll gist', ['main.js', long]) + commentForm(path));
+  await page.locator('.pending').waitFor({ state: 'detached' });
+  const after = await page.evaluate(() => ({
+    scrollTop: document.querySelector('#gist-workspace-extension').shadowRoot.querySelector('dialog').scrollTop,
+    rebuilds: window.__mainRebuilds,
+  }));
+  assert.equal(after.rebuilds, 1, 'Display completion must rebuild the detail view once');
+  assert(after.scrollTop >= scrolledTo - 5, 'Display completion must keep the scrolled position');
+}
+
+async function checkHostSinceSkip({ page, serve, open, card, count }) {
+  const path = profile + '/c0ffee';
+  serve(profile, row(path, 1, 'page1.js', false, 'Real page 1'));
+  await open();
+  await card(path).getByText('Real page 1').waitFor();
+  assert(count(profile) >= 1, 'Host ?since= must skip host reuse');
+  assert.equal(await card(path).getByText('Since card').count(), 0);
+}
+
+async function checkHostSearchLanguageSkip({ page, serve, open, card, count }) {
+  const hit = '/other/abcd2';
+  serve('/search?q=demo', `<h2>1 gist result</h2>` + row(hit, 1, 'all-langs.js'));
+  await open();
+  await card(hit).locator('.card-title').filter({ hasText: 'all-langs.js' }).waitFor();
+  assert(count('/search?q=demo') >= 1, 'Host search with l= must skip host reuse');
+  assert.equal(await card(hit).locator('.card-title').filter({ hasText: 'py-only.js' }).count(), 0);
+}
+
+async function checkOtherCacheRawSha({ page, serve, open, close, count }) {
+  const path = '/other/c0ffee12';
+  serve(path, shaFiles(path, '111111', ['f0.js', 'VISIBLE_0'], ['f1.js', 'VISIBLE_1']));
+  serve(path + '/raw/111111/f0.js', { contentType: 'text/plain', body: 'RAW_V1_0' });
+  serve(path + '/raw/111111/f1.js', { contentType: 'text/plain', body: 'RAW_V1_1' });
+  await open();
+  await page.locator('.detail-source').filter({ hasText: 'RAW_V1_0' }).waitFor();
+  await page.getByRole('button', { name: 'f1.js', exact: true }).click();
+  await page.locator('.detail-source').filter({ hasText: 'RAW_V1_1' }).waitFor();
+  await close();
+  serve(path, shaFiles(path, '222222', ['f0.js', 'VISIBLE_0'], ['f1.js', 'VISIBLE_1B']));
+  serve(path + '/raw/222222/f0.js', { contentType: 'text/plain', body: 'RAW_V2_0' });
+  serve(path + '/raw/222222/f1.js', { contentType: 'text/plain', body: 'RAW_V2_1' });
+  await open();
+  await page.getByRole('button', { name: 'f0.js', exact: true }).click();
+  await page.locator('.detail-source').filter({ hasText: 'RAW_V2_0' }).waitFor();
+  await page.getByRole('button', { name: 'f1.js', exact: true }).click();
+  await page.locator('.detail-source').filter({ hasText: 'RAW_V2_1' }).waitFor();
+  assert(count(path + '/raw/222222/f1.js') >= 1, 'A new raw revision SHA must be fetched after reopen');
+  assert.equal(await page.locator('.detail-source').filter({ hasText: 'RAW_V1_1' }).count(), 0);
+}
+
+async function checkFailedRawRemainingCount({ page, serve, open }) {
+  const path = '/other/c0ffee12';
+  serve(path, files(path, ['f0.js', 'VISIBLE_0'], ['f1.js', 'VISIBLE_1']));
+  serve(path + '/raw/f0.js', { contentType: 'text/plain', body: 'RAW_0' });
+  serve(path + '/raw/f1.js', 503);
+  await open();
+  await page.locator('.detail-source').filter({ hasText: 'RAW_0' }).waitFor();
+  await page.getByRole('button', { name: 'f1.js', exact: true }).click();
+  await page.locator('.retry-raw').waitFor();
+  assert.equal(await page.locator('.load-remaining-files').count(), 0, 'Failed raw files must not inflate the remaining-file button');
+}
+
+async function checkPublicSearchDirtyRevalidate({ page, serve, open, card, count }) {
+  const path = profile + '/c0ffee';
+  serve(profile, row(path));
+  serve('/search?q=pubmine', `<h2>1 gist result</h2>` + row(path, 1, 'mine.js', false, 'Search title'));
+  serve(path, displayPage(path, 'Search title', 'main.js'));
+  serve(path + '/edit', editForm(path, 'Search title', 'main.js'));
+  serve('POST ' + path, displayPage(path, 'Saved search title', ['main.js', 'saved()']));
+  await open();
+  await page.getByRole('button', { name: '代码库', exact: true }).click();
+  await page.locator('#library-query').fill('pubmine');
+  await page.getByRole('button', { name: '搜索公开 Gist', exact: true }).click();
+  await card(path).waitFor();
+  assert.equal(count('/search?q=pubmine'), 1);
+  await card(path).locator('.card-title').click();
+  await page.locator('.detail-editor').waitFor();
+  await page.getByRole('button', { name: '编辑', exact: true }).click();
+  await page.getByRole('button', { name: '保存修改', exact: true }).waitFor();
+  serve(path, displayPage(path, 'Saved search title', ['main.js', 'saved()']));
+  serve('/search?q=pubmine', `<h2>1 gist result</h2>` + row(path, 1, 'mine.js', false, 'Saved search title'));
+  await page.locator('.editor-input').fill('saved()');
+  await page.getByRole('button', { name: '保存修改', exact: true }).click();
+  await page.getByText('已保存到 GitHub Gist', { exact: true }).waitFor();
+  const beforeBack = count('/search?q=pubmine');
+  await page.locator('.back').click();
+  await card(path).getByText('Saved search title').waitFor();
+  assert(count('/search?q=pubmine') > beforeBack, 'Returning to dirty public search must refetch /search');
+}
+
+async function checkEditBeforeDisplayHidesSecret({ page, serve, hold, open, card }) {
+  const path = profile + '/c0ffee';
+  serve(profile, row(path, 1, 'main.js', false, 'Public gist'));
+  serve(path + '/edit', editForm(path, 'Public gist', 'main.js'));
+  hold(path);
+  await open();
+  await card(path).locator('.card-title').click();
+  await page.locator('.detail-editor').waitFor();
+  await page.getByRole('button', { name: '编辑', exact: true }).click();
+  await page.getByRole('button', { name: '保存修改', exact: true }).waitFor();
+  assert.equal(await page.locator('.pill.secret').count(), 0, 'Unknown visibility must not show a Secret badge');
+}
+
+async function checkSlowPageFallsBackToSerial({ page, serve, hold, open, card, count, arrival }) {
+  page.setDefaultTimeout(15000);
+  const first = profile + '/aaa01';
+  const second = profile + '/bbb02';
+  const third = profile + '/ccc03';
+  const fourth = profile + '/ddd04';
+  serve(profile, row(first) + '<a rel="next" href="/tester?page=2">Older</a>');
+  serve('/tester?page=2', new Promise(resolve => setTimeout(() => resolve(
+    row(second) + '<a rel="next" href="/tester?page=3">Older</a>'
+  ), 4500)));
+  const pageThree = hold('/tester?page=3');
+  serve('/tester?page=4', row(fourth));
+  serve(first, files(first, 'main.js'));
+  serve(second, files(second, 'second.js'));
+  serve(third, files(third, 'third.js'));
+  serve(fourth, files(fourth, 'fourth.js'));
+  const pageTwoArrived = arrival('/tester?page=2');
+  const pageThreeArrived = arrival('/tester?page=3');
+  await open();
+  await card(first).waitFor();
+  await pageTwoArrived;
+  await card(second).waitFor();
+  await pageThreeArrived;
+  await page.waitForTimeout(200);
+  assert.equal(count('/tester?page=4'), 0, 'A slow page must fall back to serial paging before page 4');
+  pageThree(row(third) + '<a rel="next" href="/tester?page=4">Older</a>');
+  await card(third).waitFor();
+  await card(fourth).waitFor();
+}
+
+async function checkRateLimitReportsImmediately({ page, serve, open, card, count, arrival }) {
+  const first = profile + '/aaa01';
+  serve(profile, row(first) + '<a rel="next" href="/tester?page=2">Older</a>');
+  serve('/tester?page=2', { status: 429, headers: { 'Retry-After': '30' }, body: 'slow' });
+  const started = Date.now();
+  const pageTwoArrived = arrival('/tester?page=2');
+  await open();
+  await card(first).waitFor();
+  await pageTwoArrived;
+  await page.locator('.scan-error').waitFor();
+  assert(Date.now() - started < 5000, 'HTTP 429 must surface immediately instead of waiting Retry-After');
+  assert.equal(count('/tester?page=2'), 1, 'HTTP 429 must not silently retry the limited page');
+  await page.getByRole('button', { name: '继续加载', exact: true }).waitFor();
 }

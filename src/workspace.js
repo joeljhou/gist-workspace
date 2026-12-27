@@ -425,8 +425,16 @@
     return page == null || page === '' || page === '1';
   }
 
+  function hostQueryKeysAllowed(allowed) {
+    for (const key of new URLSearchParams(location.search).keys()) {
+      if (!allowed.has(key)) return false;
+    }
+    return true;
+  }
+
   function hostLibraryParamsMatch(sort) {
     const params = new URLSearchParams(location.search);
+    if (params.has('since') || !hostQueryKeysAllowed(new Set(['page', 'sort', 'direction']))) return false;
     const [, field, direction] = librarySorts[sort] || librarySorts['created-desc'];
     const hostSort = params.get('sort') || 'created';
     const hostDirection = params.get('direction') || 'desc';
@@ -435,6 +443,7 @@
 
   function hostSearchParamsMatch(query, sort) {
     const params = new URLSearchParams(location.search);
+    if (params.has('l') || !hostQueryKeysAllowed(new Set(['q', 'p', 'page', 's', 'o']))) return false;
     const [, field, direction] = searchSorts[sort] || searchSorts.best;
     return (params.get('q') || '').trim() === String(query || '').trim() &&
       (params.get('s') || '') === (field || '') &&
@@ -2269,6 +2278,8 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       libraryDirty.add('starred');
     }
     if (publicSearch) publicSearch.dirty = true;
+    invalidateHostReuse();
+    for (const entry of libraryCache.values()) entry.allowHost = false;
   }
 
   function saveAffectsSort(scope) {
@@ -2380,7 +2391,17 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
   }
 
   async function readLibraryPage(entry, path, signal) {
-    return readLibrary(path, entry.scope, entry.sort, signal, { allowHost: !entry.seen.size && entry.allowHost });
+    const started = Date.now();
+    const allowHost = !entry.seen.size && entry.allowHost;
+    try {
+      return await readLibrary(path, entry.scope, entry.sort, signal, { allowHost });
+    } catch (error) {
+      if (error?.kind === 'rateLimit') entry.serialOnly = true;
+      throw error;
+    } finally {
+      if (!entry.seen.size) entry.allowHost = false;
+      if (Date.now() - started > 4000) entry.serialOnly = true;
+    }
   }
 
   async function speculateLibraryPages(entry, signal) {
@@ -2423,6 +2444,11 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
           if (item.error) {
             if (signal.aborted) throw item.error;
             if (stop) continue;
+            if (item.error.kind === 'rateLimit') {
+              entry.serialOnly = true;
+              dropLarger(expect - 1);
+              throw item.error;
+            }
             entry.pageFailures = (entry.pageFailures || 0) + 1;
             if (serialLibraryOnly(entry, item.error) || entry.pageFailures >= 2) {
               entry.serialOnly = true;
@@ -2442,6 +2468,10 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
           const nextPage = numericLibraryPage(item.result.next);
           if (nextPage !== expect + 1) {
             entry.serialOnly = true;
+            dropLarger(expect);
+            return true;
+          }
+          if (entry.serialOnly) {
             dropLarger(expect);
             return true;
           }
@@ -2518,6 +2548,8 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       entry.seen = new Set();
       entry.paths = new Set();
       entry.next = null;
+      entry.allowHost = false;
+      invalidateHostReuse();
     }
     if (entry.baseStatus !== 'reading' && entry.baseStatus !== 'complete') entry.promise = scanLibrary(entry);
     renderLoadedLibrary();
@@ -2797,6 +2829,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
   }
 
   function render() {
+    const detailScroll = dialog.scrollTop;
     if (!reads.frozen) renderTop();
     disposeEditorObserver();
     disposeTabOverflowWatchers();
@@ -2822,10 +2855,9 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       return;
     }
     const keepScroll = state.view === 'detail' && state.preserveDetailScroll;
-    const scroll = dialog.scrollTop;
     if (state.view === 'detail') renderDetail();
     if (state.view === 'edit') renderEditor();
-    dialog.scrollTop = keepScroll ? scroll : 0;
+    dialog.scrollTop = keepScroll ? detailScroll : 0;
     state.preserveDetailScroll = false;
   }
 
@@ -4113,7 +4145,8 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     if (!usingPublicSearch()) return;
     if (publicSearch?.dirty) {
       publicSearch.dirty = false;
-      void startPublicSearch(publicSearch.page, { reuse: true });
+      publicSearch.results.clear();
+      void startPublicSearch(publicSearch.page);
       return;
     }
     if (publicSearch?.query !== state.publicQuery || publicSearch.sort !== state.publicSort) void startPublicSearch();
@@ -4237,7 +4270,17 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
 
   function remainingRawCount(item) {
     if (!item?.files || item.editable || !detailRawSession?.prefetchStarted || detailRawSession.loadAll) return 0;
-    return item.files.filter(file => file.raw && file.incomplete && !file.rawPending && !file.rawQueued).length;
+    return item.files.filter(file => file.raw && file.incomplete && !file.rawPending && !file.rawQueued && !file.rawError).length;
+  }
+
+  function syncRemainingRawButton(item) {
+    const remaining = remainingRawCount(item);
+    const control = main.querySelector('.load-remaining-files');
+    if (!remaining) {
+      control?.remove();
+      return;
+    }
+    if (control) setText(control, t(...listing.loadFiles(remaining)));
   }
 
   function settleRawJob(job, error) {
@@ -4268,7 +4311,13 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
         if (detailRawSession !== session || state.detailRequest !== session.requestId || state.detail?.path !== session.path) return;
         state.detail.files[job.index] = { ...state.detail.files[job.index], ...result, rawQueued: false };
         rememberDetail(state.detail);
-        if (state.open && state.view === 'detail') paintDetail({ preserve: true });
+        if (state.open && state.view === 'detail') {
+          if (job.index === state.selection) {
+            const editor = main.querySelector('.detail-editor');
+            if (editor) renderDetailFile(editor, state.detail);
+          }
+          syncRemainingRawButton(state.detail);
+        }
       }).catch(error => {
         if (error?.name !== 'AbortError' && !session.signal.aborted) settleRawJob(job, error);
       }).finally(() => {
@@ -4317,7 +4366,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     if (!session || state.detail?.path !== session.path) return;
     const files = state.detail.files;
     const pending = adjacentRawOrder(files.length, state.selection)
-      .filter(index => files[index].raw && files[index].incomplete && !files[index].rawPending && !files[index].rawQueued);
+      .filter(index => files[index].raw && files[index].incomplete && !files[index].rawPending && !files[index].rawQueued && !files[index].rawError);
     const budget = all || session.loadAll ? pending.length : Math.max(0, rawPrefetchBudget - session.prefetched);
     for (const index of pending.slice(0, budget)) {
       session.prefetched++;
@@ -4584,6 +4633,11 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     let page = null;
     let editError = null;
     let displayError = null;
+    let renderedOnce = Boolean(state.detail?.files?.length);
+    const paintOpenDetail = ({ preserve = false } = {}) => {
+      paintDetail({ preserve: renderedOnce || preserve });
+      if (state.open && state.view === 'detail' && state.detail?.files?.length) renderedOnce = true;
+    };
 
     const showNative = value => {
       if (!current() || !value) return;
@@ -4596,7 +4650,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
         original: fingerprint(value),
         date: previous?.date || item?.date,
         avatar: previous?.avatar || item?.avatar,
-        isPublic: previous?.isPublic,
+        isPublic: previous?.isPublic ?? item?.isPublic,
         viewerLogin: previous?.viewerLogin || '',
         actions: previous?.actions || null,
         comments: previous?.comments || null,
@@ -4608,7 +4662,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       if (!files.some(file => file.content === undefined)) {
         backfillLanguages(path, files, state.detail.date || item?.date || '');
       }
-      if (!state.detail.displayReady) paintDetail({ preserve: Boolean(cached || previous?.userSelected) });
+      if (!state.detail.displayReady) paintOpenDetail({ preserve: Boolean(cached || previous?.userSelected) });
     };
 
     const showDisplay = value => {
@@ -4650,7 +4704,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
         backfillLanguages(path, files, headerDate || item?.date || '');
       }
       void readSubscription(state.detail, signal);
-      paintDetail({ preserve: true });
+      paintOpenDetail({ preserve: true });
     };
 
     try {
@@ -4678,22 +4732,6 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       if (editable) {
         await editTask;
         if (!current()) return;
-        if (native && !page && !displayError) {
-          void displayTask.then(value => {
-            if (value) showDisplay(value);
-            else if (current() && displayError) {
-              state.detail.displayError = errorMessage(displayError);
-              state.detail.displayReady = false;
-              paintDetail({ preserve: true });
-            }
-          }).catch(error => {
-            if (!current() || error?.name === 'AbortError') return;
-            if (error.kind === 'identity') return;
-            state.detail.displayError = errorMessage(error);
-            state.detail.displayReady = false;
-            paintDetail({ preserve: true });
-          });
-        }
       }
 
       const settledPage = page || await displayTask;
@@ -4701,68 +4739,77 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       if (editable && !native) await editTask;
       if (!current()) return;
 
-      if (!settledPage && !native && !state.detail?.files?.length) {
-        throw displayError || editError || uiError(t('GitHub 未返回可查看的文件。', 'GitHub did not return any files to display.'));
-      }
-      if (settledPage && !state.detail?.displayReady) {
-        if (!editable) {
-          const publicFiles = nativePageFiles(settledPage.doc);
-          const cachedFiles = new Map((state.detail?.files || []).map(file => [file.name, file]));
-          const files = publicFiles.map(file => {
-            const cached = cachedFiles.get(file.name);
-            if (cached && !cached.incomplete && typeof cached.content === 'string') {
-              return { ...file, content: cached.content, incomplete: false, rawPending: false };
-            }
-            return previewPublicFile(file);
-          });
-          if (!current()) return;
-          page = settledPage;
-          const detailsDescription = settledPage.doc.querySelector('.gist-content [itemprop="about"], .gist-content .gist-description, .gist-description');
-          const description = detailsDescription?.textContent?.trim() ?? item?.title ??
-            settledPage.doc.querySelector('meta[property="og:title"]')?.content ?? '';
-          const summary = readDescription(description);
-          const header = settledPage.doc.querySelector('.gisthead') || settledPage.doc.querySelector('main') || settledPage.doc;
-          const viewerLogin = commentDraftKey(settledPage.url.pathname) === commentDraftKey(path)
-            ? normalizeLogin(settledPage.doc.querySelector('meta[name="user-login"]')?.content) : '';
-          const userSelected = Boolean(state.detail?.userSelected);
-          state.detail = {
-            ...summary, path, owner, editable, viewerLogin, files,
-            date: item?.date || header.querySelector('relative-time')?.getAttribute('datetime'),
-            avatar: header.querySelector('img.avatar')?.getAttribute('src') || item?.avatar,
-            isPublic: !secretLabel(header),
-            actions: articleActions(settledPage.doc, path, owner),
-            comments: currentComments(settledPage.doc),
-            displayReady: true, openInEditor: edit, userSelected,
-          };
-          applyHashSelection(files, hash, userSelected);
-          if (state.selection >= files.length) state.selection = 0;
-          void readSubscription(state.detail, signal);
-          paintDetail({ preserve: Boolean(cached) });
-          await startOtherDetailRaws(path, signal, requestId);
-          if (!current()) return;
-        } else {
-          showDisplay(settledPage);
+      if (!settledPage && !native) {
+        forgetDetail(path);
+        controller.abort();
+        state.detail = {
+          path, openInEditor: edit,
+          error: errorMessage(displayError || editError || uiError(t('GitHub 未返回可查看的文件。', 'GitHub did not return any files to display.'))),
+        };
+        renderedOnce = false;
+      } else {
+        if (settledPage && !state.detail?.displayReady) {
+          if (!editable) {
+            const publicFiles = nativePageFiles(settledPage.doc);
+            const cachedFiles = new Map((state.detail?.files || []).map(file => [file.name, file]));
+            const files = publicFiles.map(file => {
+              const cachedFile = cachedFiles.get(file.name);
+              if (cachedFile && !cachedFile.incomplete && typeof cachedFile.content === 'string' &&
+                  cachedFile.raw && plainRawUrl(cachedFile.raw) === plainRawUrl(file.raw) &&
+                  (cachedFile.visibleCode || '') === (file.visibleCode || '')) {
+                return { ...file, content: cachedFile.content, incomplete: false, rawPending: false };
+              }
+              return previewPublicFile(file);
+            });
+            if (!current()) return;
+            page = settledPage;
+            const detailsDescription = settledPage.doc.querySelector('.gist-content [itemprop="about"], .gist-content .gist-description, .gist-description');
+            const description = detailsDescription?.textContent?.trim() ?? item?.title ??
+              settledPage.doc.querySelector('meta[property="og:title"]')?.content ?? '';
+            const summary = readDescription(description);
+            const header = settledPage.doc.querySelector('.gisthead') || settledPage.doc.querySelector('main') || settledPage.doc;
+            const viewerLogin = commentDraftKey(settledPage.url.pathname) === commentDraftKey(path)
+              ? normalizeLogin(settledPage.doc.querySelector('meta[name="user-login"]')?.content) : '';
+            const userSelected = Boolean(state.detail?.userSelected);
+            state.detail = {
+              ...summary, path, owner, editable, viewerLogin, files,
+              date: item?.date || header.querySelector('relative-time')?.getAttribute('datetime'),
+              avatar: header.querySelector('img.avatar')?.getAttribute('src') || item?.avatar,
+              isPublic: !secretLabel(header),
+              actions: articleActions(settledPage.doc, path, owner),
+              comments: currentComments(settledPage.doc),
+              displayReady: true, openInEditor: edit, userSelected,
+            };
+            applyHashSelection(files, hash, userSelected);
+            if (state.selection >= files.length) state.selection = 0;
+            void readSubscription(state.detail, signal);
+            paintOpenDetail({ preserve: Boolean(cached) });
+            await startOtherDetailRaws(path, signal, requestId);
+            if (!current()) return;
+          } else {
+            showDisplay(settledPage);
+          }
         }
+        if (editable && !native && settledPage) {
+          const publicFiles = nativePageFiles(settledPage.doc);
+          if (!state.detail?.displayReady) showDisplay(settledPage);
+          state.detail.files = publicFiles.map(file => ({ ...file, content: file.visibleCode, incomplete: true }));
+          state.detail.editError = errorMessage(editError || uiError(t(...listing.editFailed)));
+          state.detail.original = null;
+          state.detail.fromCache = false;
+          paintOpenDetail({ preserve: true });
+        } else if (editable && native && !settledPage) {
+          state.detail.displayError = errorMessage(displayError || uiError(t(...listing.displayFailed)));
+          state.detail.displayReady = false;
+          paintOpenDetail({ preserve: true });
+        }
+        rememberDetail(state.detail);
       }
-      if (editable && !native && settledPage) {
-        const publicFiles = nativePageFiles(settledPage.doc);
-        if (!state.detail?.displayReady) showDisplay(settledPage);
-        state.detail.files = publicFiles.map(file => ({ ...file, content: file.visibleCode, incomplete: true }));
-        state.detail.editError = errorMessage(editError || uiError(t(...listing.editFailed)));
-        state.detail.original = null;
-        state.detail.fromCache = false;
-        paintDetail({ preserve: true });
-      } else if (editable && native && !settledPage) {
-        state.detail.displayError = errorMessage(displayError || uiError(t(...listing.displayFailed)));
-        state.detail.displayReady = false;
-        paintDetail({ preserve: true });
-      }
-      rememberDetail(state.detail);
     } catch (error) {
       if (requestId !== state.detailRequest) return;
       if (state.detail?.files?.length) {
         state.detail.displayError = errorMessage(error);
-        paintDetail({ preserve: true });
+        paintOpenDetail({ preserve: true });
       } else {
         controller.abort();
         state.detail = { path, error: errorMessage(error), openInEditor: edit };
@@ -4773,7 +4820,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       await editGist({ fromNative: true });
       return;
     }
-    paintDetail({ preserve: Boolean(cached) });
+    if (!renderedOnce) paintDetail({ preserve: Boolean(cached) });
     if (/^#(?:comments|gistcomment-\d+)$/.test(hash)) shadow.getElementById('gist-comments')?.scrollIntoView();
     return state.detail;
   }
@@ -5096,7 +5143,8 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     if (item.error) {
       const error = element('p', 'notice', item.error);
       error.setAttribute('role', 'alert');
-      main.append(error, link(t('在 GitHub 打开 ↗', 'Open on GitHub ↗'), item.path));
+      main.append(error, button(t(...listing.retry), () => openDetail(item.path, null, { selection: state.selection }), 'btn retry-display'),
+        link(t('在 GitHub 打开 ↗', 'Open on GitHub ↗'), item.path));
       return;
     }
 
@@ -5828,13 +5876,20 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     }, { fromNative, content });
   }
 
+  let editGistPending = false;
+
   async function editGist({ fromNative = false } = {}) {
     let detail = state.detail;
-    if (!detail?.path) return;
+    if (!detail?.path || editGistPending) return;
+    const requestId = state.detailRequest;
+    const stillOpen = () => !reads.frozen && state.open && state.view === 'detail' &&
+      state.detailRequest === requestId && state.detail?.path === detail.path;
+    editGistPending = true;
     try {
+      const selectedName = detail.files?.[state.selection]?.name;
       if (!detail.original || detail.fromCache) {
-        const native = await getNativeForm(detail.path);
-        if (state.detail?.path !== detail.path) return;
+        const native = await getNativeForm(detail.path, detailController?.signal);
+        if (!stillOpen()) return;
         detail = state.detail;
         detail.original = fingerprint(native);
         detail.files = mergeNativeFiles(native, detail.files);
@@ -5844,13 +5899,19 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
         detail.fromCache = false;
         detail.editError = null;
       }
+      if (!stillOpen() || !detail.files?.length) return;
+      const named = selectedName ? detail.files.findIndex(file => file.name === selectedName) : -1;
+      const selection = named >= 0 ? named : Math.min(state.selection, Math.max(0, detail.files.length - 1));
       beginDraft({
         path: detail.path, original: detail.original, title: detail.title,
         tags: [...(detail.tags || [])], tagInput: '', isPublic: detail.isPublic,
         files: detail.files.map(({ name, content, oid }) => ({ name, content, oid, originalName: name })),
-      }, { selection: state.selection, fromNative });
+      }, { selection, fromNative });
     } catch (error) {
+      if (error?.name === 'AbortError' || !stillOpen()) return;
       inform(errorMessage(error));
+    } finally {
+      editGistPending = false;
     }
   }
 
@@ -6423,7 +6484,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       describe();
       access.append(label, visibility, note);
       controls.append(access);
-    } else {
+    } else if (draft.isPublic !== undefined) {
       controls.append(visibilityPill(draft.isPublic));
     }
 
