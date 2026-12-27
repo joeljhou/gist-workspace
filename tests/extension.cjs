@@ -259,10 +259,13 @@ async function run() {
     await worker.evaluate(() => chrome.storage.local.set({ locale: 'en', theme: 'light' }));
     await library.reload();
     await library.getByRole('heading', { name: 'Library', exact: true }).waitFor();
-    assert.equal(await library.locator('.workspace-close').getAttribute('aria-label'), 'Close Gist Workspace');
+    assert.equal(await library.locator('.workspace-close').getAttribute('aria-label'), 'Show original page');
+    assert.equal(await library.locator('.workspace-close').getAttribute('title'), 'Show original page');
     assert.equal(await library.locator('dialog[open]').getAttribute('data-theme'), 'light');
     await worker.evaluate(() => chrome.storage.local.remove(['locale', 'theme']));
     await library.getByRole('heading', { name: '代码库', exact: true }).waitFor();
+    assert.equal(await library.locator('.workspace-close').getAttribute('aria-label'), restoreLabel);
+    assert.equal(await library.locator('.workspace-close').getAttribute('title'), restoreLabel);
     await library.locator('dialog[open][data-theme="dark"]').waitFor();
 
     await checkBidirectionalRouting(library);
@@ -271,6 +274,9 @@ async function run() {
     await otherBall.hover();
     const [editor] = await Promise.all([context.waitForEvent('page'), another.getByRole('button', { name: '创建 Gist', exact: true }).click()]);
     await editor.getByRole('textbox', { name: '文件内容' }).waitFor();
+    await editor.getByRole('heading', { name: 'Gist 描述…', exact: true }).waitFor();
+    await editor.getByRole('button', { name: '代码 1.txt', exact: true }).waitFor();
+    assert.equal(await editor.locator('#gist-title').getAttribute('placeholder'), 'Gist 描述…');
     assert.equal(editor.url(), 'https://gist.github.com/');
 
     await library.goto(nativeGist);
@@ -422,21 +428,49 @@ async function checkPreferences(worker, library, home) {
   await verifyMenus(true, true);
 
   // Toggling "Show floating orb" in top-right panel syncs orb visibility, orb panel, close button, menus, and other tabs.
+  const closeButton = library.locator('.workspace-close');
+  assert.equal(await closeButton.getAttribute('aria-label'), 'Show original page');
+  assert.equal(await closeButton.getAttribute('title'), 'Show original page');
   const topToggleEn = topPanel.getByRole('switch', { name: 'Show floating orb', exact: true });
   await topToggleEn.click();
   await workspaceOrb.waitFor({ state: 'hidden' });
   await homeOrb.waitFor({ state: 'hidden' });
-  await library.locator('.workspace-close').waitFor();
+  await closeButton.waitFor();
   assert.equal(await topToggleEn.getAttribute('aria-checked'), 'false');
   assert.equal(await panel.locator('.gw-visibility').getAttribute('aria-checked'), 'false');
   await verifyMenus(true, false);
   await topToggleEn.click();
   await workspaceOrb.waitFor();
   await homeOrb.waitFor();
-  await library.locator('.workspace-close').waitFor({ state: 'hidden' });
+  await closeButton.waitFor({ state: 'hidden' });
   assert.equal(await topToggleEn.getAttribute('aria-checked'), 'true');
   assert.equal(await panel.locator('.gw-visibility').getAttribute('aria-checked'), 'true');
   await verifyMenus(true, true);
+
+  // Close button hides on desktop/split viewports (>= 551px) when the floating orb is visible,
+  // reappears when the orb is hidden, and remains visible on mobile viewports (<= 550px) even with the orb visible.
+  const originalViewport = library.viewportSize();
+  try {
+    for (const width of [1280, 1000, 551]) {
+      await library.setViewportSize({ width, height: 800 });
+      await workspaceOrb.waitFor();
+      await closeButton.waitFor({ state: 'hidden' });
+    }
+    await library.setViewportSize({ width: 1000, height: 800 });
+    await topToggleEn.click();
+    await workspaceOrb.waitFor({ state: 'hidden' });
+    await closeButton.waitFor();
+    await topToggleEn.click();
+    await workspaceOrb.waitFor();
+    await closeButton.waitFor({ state: 'hidden' });
+
+    await library.setViewportSize({ width: 550, height: 800 });
+    await workspaceOrb.waitFor();
+    await closeButton.waitFor();
+  } finally {
+    await library.setViewportSize(originalViewport);
+  }
+  await closeButton.waitFor({ state: 'hidden' });
 
   // Clicking the × dismiss button inside top-right panel closes dropdown and restores focus to trigger.
   await topPanel.getByRole('button', { name: 'Close control panel', exact: true }).click();
@@ -454,10 +488,30 @@ async function checkPreferences(worker, library, home) {
   await topPanel.getByRole('button', { name: '中文', exact: true }).click();
   await verifyMenus(false, true);
   assert.equal(await topTrigger.getAttribute('aria-label'), '控制面板');
+  assert.equal(await closeButton.getAttribute('aria-label'), restoreLabel);
+  assert.equal(await closeButton.getAttribute('title'), restoreLabel);
   await verifyControlPanel(topPanel, { english: false, checked: true });
   await library.keyboard.press('Escape');
   await topPanel.waitFor({ state: 'hidden' });
   assert.equal(await dialog.isVisible(), true);
+
+  // When the floating orb is hidden on desktop width, the top-right close button is visible and closes the workspace.
+  try {
+    await library.setViewportSize({ width: 1000, height: 800 });
+    await worker.evaluate(() => chrome.storage.local.set({ launcherVisible: false }));
+    await workspaceOrb.waitFor({ state: 'hidden' });
+    await closeButton.waitFor();
+    await closeButton.click();
+    await dialog.waitFor({ state: 'hidden' });
+    await invokeMenu(worker, menuId);
+    await library.getByRole('heading', { name: '代码库', exact: true }).waitFor();
+    assert.equal(await dialog.isVisible(), true);
+  } finally {
+    await worker.evaluate(() => chrome.storage.local.set({ launcherVisible: true }));
+    await library.setViewportSize(originalViewport);
+  }
+  await workspaceOrb.waitFor();
+  await closeButton.waitFor({ state: 'hidden' });
 
   // Floating-orb control panel has identical controls and syncs back to top-right panel.
   await workspaceOrb.hover();

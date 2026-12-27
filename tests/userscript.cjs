@@ -106,6 +106,8 @@ async function run() {
     assert.equal(await page.title(), 'Gist Workspace');
     assert.equal(await page.evaluate(() => GM_getValue('locale', null)), null);
     await page.getByRole('button', { name: 'Snippet 1.txt', exact: true }).waitFor();
+    await page.getByRole('heading', { name: 'Gist description…', exact: true }).waitFor();
+    assert.equal(await page.locator('#gist-title').getAttribute('placeholder'), 'Gist description…');
     assert.deepEqual(await menu(), ['Create Gist', 'Hide Gist floating orb', 'Show original page']);
     await editor.fill('中文 主题\nCreate Gist');
     await editor.evaluate(el => el.setSelectionRange(1, 5));
@@ -142,6 +144,8 @@ async function run() {
     assert.equal(await page.locator('.editor-input').inputValue(), '中文 主题\nCreate Gist');
     assert.deepEqual(await page.locator('.editor-input').evaluate(el => [el.selectionStart, el.selectionEnd]), [1, 5]);
     assert.equal(await page.locator('.editor-footer span').last().textContent(), '2 行');
+    await page.getByRole('heading', { name: 'Gist 描述…', exact: true }).waitFor();
+    assert.equal(await page.locator('#gist-title').getAttribute('placeholder'), 'Gist 描述…');
     assert.deepEqual(await menu(), ['创建 Gist', '隐藏 Gist 悬浮球', '显示原网页'].sort());
     assert.deepEqual(await page.evaluate(() => [GM_getValue('locale'), GM_getValue('theme')]), ['zh-CN', 'light']);
 

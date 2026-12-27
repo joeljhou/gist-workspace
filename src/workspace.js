@@ -5,6 +5,7 @@
 
   const platform = globalThis.gistWorkspacePlatform;
   const { preferences } = platform;
+  const { menus } = globalThis.gistWorkspaceLocale;
 
   // Bind only UI strings. Gist content, filenames and typed text are never translated.
   // Updating individual text nodes keeps editor undo stacks, selections and open dialogs intact.
@@ -435,7 +436,7 @@ input:not([type=checkbox],[type=radio]),select{min-height:var(--control-height);
 input::placeholder,textarea::placeholder{color:var(--subtle);opacity:1}
 input[type=checkbox],input[type=radio]{accent-color:var(--accent)}
 .workspace-mark{display:block;width:32px;height:32px;object-fit:contain;pointer-events:none;flex:none}
-@media(min-width:1321px){dialog:not(:has(.gw-launcher[hidden],.gw-launcher[data-orbs-hidden])) .workspace-close{display:none}}
+@media(min-width:551px){dialog:not(:has(.gw-launcher[hidden],.gw-launcher[data-orbs-hidden])) .workspace-close{display:none}}
 /* Dropdowns */
 .dropdown-trigger{--dropdown-edge:var(--edge);font-size:13px;font-weight:400}
 .dropdown-trigger:hover{--dropdown-edge:var(--subtle)}
@@ -1192,7 +1193,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
   top.append(brand, nav, topActions);
   topWrap.append(top);
   const main = element('main', 'shell content');
-  const workspaceClose = iconButton('close', t('关闭 Gist 工作台', 'Close Gist Workspace'), closeWorkspace, 'btn ghost icon workspace-close');
+  const workspaceClose = iconButton('close', () => menus[preferences.locale].close, closeWorkspace, 'btn ghost icon workspace-close');
   topActions.append(workspaceClose);
   const toast = element('div', 'toast');
   toast.hidden = true;
@@ -4385,18 +4386,19 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     error.setAttribute('role', 'alert');
     error.tabIndex = -1;
 
+    const descriptionPlaceholder = t('Gist 描述…', 'Gist description…');
     function updateTitle(value) {
       draft.title = value;
-      const title = value.trim() || (isNew ? t('创建 Gist', 'Create Gist') : t('编辑 Gist', 'Edit Gist'));
+      const title = value.trim() || descriptionPlaceholder;
       setText(titleText, title);
       attr(heading, 'aria-label', title);
       attr(titleButton, 'aria-label', () => translate('修改标题：', 'Edit title: ') + textOf(title));
     }
-    const titleInput = input('gist-title', draft.title, t('留空时使用文件名', 'Uses the filename if blank'), updateTitle);
+    const titleInput = input('gist-title', draft.title, descriptionPlaceholder, updateTitle);
     updateTitle(draft.title);
     inlineRename(titleButton, {
       label: t('修改标题', 'Edit title'), value: () => draft.title, click: true,
-      placeholder: isNew ? t('输入 Gist 标题', 'Enter a Gist title') : '',
+      placeholder: descriptionPlaceholder,
       commit: value => {
         titleInput.value = value;
         updateTitle(value);
