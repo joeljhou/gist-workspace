@@ -384,13 +384,40 @@
     state.draftFromNative = false;
   }
 
+  function activeLogin() {
+    return (document.querySelector('meta[name="user-login"]')?.content || login || '').toLowerCase();
+  }
+
+  function commentDraftKey(path) {
+    return path ? normalizedPathname(path) : '';
+  }
+
+  function createCommentDraft(path = '', account = activeLogin()) {
+    return {
+      login: account,
+      path: commentDraftKey(path),
+      body: '',
+      uploading: false,
+      status: null,
+      update: undefined,
+    };
+  }
+
+  function matchesCommentDraft(draft, path, account = activeLogin()) {
+    return Boolean(draft && path && draft.login === account && draft.path === commentDraftKey(path));
+  }
+
+  function hasCommentDraftData(draft) {
+    return Boolean(draft && (draft.body || draft.uploading || draft.status));
+  }
+
   function detachCommentDraft() {
     if (state.commentDraft) state.commentDraft.update = undefined;
   }
 
-  function clearCommentDraft(preserveUploading = false) {
+  function clearCommentDraft() {
     detachCommentDraft();
-    if (!preserveUploading || !state.commentDraft?.uploading) state.commentDraft = null;
+    state.commentDraft = null;
   }
 
   const styles = `
@@ -1553,8 +1580,12 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       state.view = state.detail ? 'detail' : 'library';
       state.selection = state.detail ? state.previousSelection : 0;
     }
-    clearCommentDraft(true);
-    state.detail = samePage && state.detail?.path ? { path: state.detail.path } : null;
+    const keepCommentDraft = samePage && state.detail?.path &&
+      matchesCommentDraft(state.commentDraft, state.detail.path, state.detail.viewerLogin || activeLogin()) &&
+      hasCommentDraftData(state.commentDraft);
+    if (keepCommentDraft) detachCommentDraft();
+    else clearCommentDraft();
+    state.detail = samePage && state.detail?.path ? { path: state.detail.path, viewerLogin: state.detail.viewerLogin || activeLogin() } : null;
     rememberWorkspaceEntry(null);
     restoreTabIdentity?.();
     restoreTabIdentity = undefined;
@@ -3173,15 +3204,13 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     const item = hint || libraryItems().find(row => row.path === path);
     const owner = match[1];
     const editable = owner.toLowerCase() === login.toLowerCase();
-    const sameDetail = state.detail?.path === path;
+    const sameDetail = Boolean(state.detail?.path && commentDraftKey(state.detail.path) === commentDraftKey(path));
     clearDraft();
     state.selection = selection;
-    if (!sameDetail) {
-      detachCommentDraft();
-      state.markdownView = false;
-      state.commentDraft = { body: '', uploading: false, status: '' };
-    } else {
-      state.commentDraft ||= { body: '', uploading: false, status: '' };
+    if (!sameDetail) state.markdownView = false;
+    if (!sameDetail || !matchesCommentDraft(state.commentDraft, path)) {
+      clearCommentDraft();
+      state.commentDraft = createCommentDraft(path);
     }
     state.detail = { path, pending: true, openInEditor: edit };
     state.view = 'detail';
@@ -3189,6 +3218,12 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     try {
       const [native, page] = await Promise.all([editable ? getNativeForm(path) : null, requestPage(path)]);
       if (requestId !== state.detailRequest) return;
+      const pageLogin = page.doc.querySelector('meta[name="user-login"]')?.content?.toLowerCase() || '';
+      const viewerLogin = pageLogin || activeLogin();
+      if (!matchesCommentDraft(state.commentDraft, path, viewerLogin)) {
+        clearCommentDraft();
+        state.commentDraft = createCommentDraft(path, viewerLogin);
+      }
       const publicFiles = nativePageFiles(page.doc);
       let files;
       if (native) {
@@ -3215,7 +3250,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       const summary = readDescription(description);
       const header = page.doc.querySelector('.gisthead') || page.doc.querySelector('main') || page.doc;
       state.detail = {
-        ...summary, path, owner, editable,
+        ...summary, path, owner, editable, viewerLogin,
         original: native && fingerprint(native), files,
         date: item?.date || header.querySelector('relative-time')?.getAttribute('datetime'),
         avatar: header.querySelector('img.avatar')?.getAttribute('src') || item?.avatar,
@@ -3278,8 +3313,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       await postNativeForm(form, values);
       if (state.detail === item) {
         if (values?.['comment[body]']) {
-          detachCommentDraft();
-          state.commentDraft = { body: '', uploading: false, status: '' };
+          clearCommentDraft();
         }
         await openDetail(item.path, null, { selection });
         if (verify && !verify(state.detail)) throw uiError(t('GitHub 返回的状态未更新，请到 GitHub 原页面确认。', 'GitHub did not reflect the change. Check the original Gist.'));
@@ -3757,8 +3791,51 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     return (image ? '!' : '') + '[' + label + '](' + href.href + ')';
   }
 
+  function commentDraftStatus(status) {
+    if (!status) return t('粘贴或拖入图片即可上传', 'Paste or drop images to upload');
+    if (status.kind === 'uploading') return t('正在上传附件…', 'Uploading attachments…');
+    const { added = 0, failed = 0, firstError = null } = status;
+    if (!added && !failed) return t('粘贴或拖入图片即可上传', 'Paste or drop images to upload');
+    const success = added ? t(`已添加 ${added} 个附件。`, `Added ${added} ${added === 1 ? 'attachment' : 'attachments'}. `) : '';
+    if (!failed) return success;
+    const failure = t(failed + ' 个附件上传失败。', failed + ' failed to upload. ');
+    return () => textOf(success) + failure() + textOf(firstError || '');
+  }
+
+  async function attachCommentFiles(draft, settings, files, selectionStart, selectionEnd) {
+    if (!files.length || draft.uploading) return;
+    const original = draft.body;
+    draft.uploading = true;
+    draft.status = { kind: 'uploading' };
+    if (state.commentDraft === draft) draft.update?.();
+    const links = [];
+    const errors = [];
+    for (const file of files) {
+      try { links.push(await uploadCommentAttachment(settings, file)); }
+      catch (error) { errors.push(errorMessage(error)); }
+    }
+    const changed = draft.body !== original;
+    let caret;
+    if (links.length) {
+      const before = draft.body.slice(0, changed ? draft.body.length : selectionStart);
+      const after = changed ? '' : draft.body.slice(selectionEnd);
+      const lead = before && !before.endsWith('\n') ? '\n' : '';
+      const added = lead + links.join('\n') + '\n';
+      draft.body = before + added + after;
+      caret = before.length + added.length;
+    }
+    draft.uploading = false;
+    draft.status = links.length || errors.length
+      ? { kind: 'done', added: links.length, failed: errors.length, firstError: errors[0] || null }
+      : null;
+    if (state.commentDraft === draft) draft.update?.(caret);
+  }
+
   function commentComposer(item) {
-    const draft = state.commentDraft ||= { body: '', uploading: false, status: '' };
+    const draftAccount = item.viewerLogin || activeLogin();
+    const draft = matchesCommentDraft(state.commentDraft, item.path, draftAccount)
+      ? state.commentDraft
+      : (state.commentDraft = createCommentDraft(item.path, draftAccount));
     const form = element('form', 'comment-form');
     const area = element('textarea');
     attr(area, 'placeholder', t('发表评论，支持 Markdown', 'Write a comment using Markdown'));
@@ -3774,57 +3851,35 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     picker.multiple = true;
     picker.hidden = true;
     const choose = button(t('添加附件', 'Add attachment'), () => picker.click(), 'btn ghost');
+    let renderedStatus = Symbol();
 
-    function update() {
+    function update(caret) {
       if (area.value !== draft.body) area.value = draft.body;
       send.disabled = !draft.body.trim() || area.readOnly || draft.uploading;
       choose.disabled = area.readOnly || draft.uploading;
-      setText(status, draft.status || t('粘贴或拖入图片即可上传', 'Paste or drop images to upload'));
+      if (renderedStatus !== draft.status) {
+        renderedStatus = draft.status;
+        setText(status, commentDraftStatus(draft.status));
+      }
+      if (caret !== undefined && area.isConnected && shadow.activeElement === area) area.setSelectionRange(caret, caret);
     }
 
-    async function attach(files) {
+    function startAttach(files) {
       if (!files.length || draft.uploading || area.readOnly) return;
-      const original = draft.body;
-      const start = area.selectionStart;
-      const end = area.selectionEnd;
-      draft.uploading = true;
-      draft.status = t('正在上传附件…', 'Uploading attachments…');
-      draft.update?.();
-      const links = [];
-      const errors = [];
-      for (const file of files) {
-        try { links.push(await uploadCommentAttachment(settings, file)); }
-        catch (error) { errors.push(errorMessage(error)); }
-      }
-      const changed = draft.body !== original;
-      let caret;
-      if (links.length) {
-        const before = draft.body.slice(0, changed ? draft.body.length : start);
-        const after = changed ? '' : draft.body.slice(end);
-        const lead = before && !before.endsWith('\n') ? '\n' : '';
-        const added = lead + links.join('\n') + '\n';
-        draft.body = before + added + after;
-        caret = before.length + added.length;
-      }
-      draft.uploading = false;
-      const success = links.length ? t(`已添加 ${links.length} 个附件。`, `Added ${links.length} ${links.length === 1 ? 'attachment' : 'attachments'}. `) : '';
-      const failed = t(errors.length + ' 个附件上传失败。', errors.length + ' failed to upload. ');
-      draft.status = errors.length ? () => textOf(success) + failed() + textOf(errors[0]) : success;
-      draft.update?.();
-      if (caret !== undefined && area.isConnected && shadow.activeElement === area) area.setSelectionRange(caret, caret);
+      void attachCommentFiles(draft, settings, files, area.selectionStart, area.selectionEnd);
     }
 
     if (settings) {
       picker.accept = settings.accept;
       picker.addEventListener('change', () => {
-        void attach([...picker.files]);
+        startAttach([...picker.files]);
         picker.value = '';
       });
       area.addEventListener('paste', event => {
         const files = [...(event.clipboardData?.files || [])];
         if (!files.length) return;
         event.preventDefault();
-        void attach(files);
+        startAttach(files);
       });
       form.addEventListener('dragover', event => {
         if (event.dataTransfer?.types.includes('Files')) event.preventDefault();
@@ -3833,7 +3888,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
         const files = [...(event.dataTransfer?.files || [])];
         if (!files.length) return;
         event.preventDefault();
-        void attach(files);
+        startAttach(files);
       });
       controls.append(picker, choose, status);
     }

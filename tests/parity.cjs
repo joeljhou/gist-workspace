@@ -526,6 +526,28 @@ async function run(mode) {
     await page.locator('.detail-tags').getByText('公开', { exact: true }).waitFor();
     assert.deepEqual(mutations, ['publish']);
 
+    // Same-page close/reopen on a native detail page must preserve unsent comment text and uploaded attachment links.
+    await Promise.all([page.waitForURL(origin + created), page.locator('.gw-main[aria-pressed="true"]').click()]);
+    await ball.waitFor();
+    await ball.click();
+    const samePageComment = page.getByRole('textbox', { name: '评论内容', exact: true });
+    await samePageComment.waitFor();
+    await samePageComment.fill('Keep across same-page close');
+    const [samePagePicker] = await Promise.all([
+      page.waitForEvent('filechooser'),
+      page.getByRole('button', { name: '添加附件', exact: true }).click(),
+    ]);
+    await samePagePicker.setFiles({ name: 'reopen.png', mimeType: 'image/png', buffer: png });
+    await page.getByText('已添加 1 个附件。', { exact: true }).waitFor();
+    const expectedReopenComment = `Keep across same-page close\n![reopen.png](${imageUrl})\n`;
+    assert.equal(await samePageComment.inputValue(), expectedReopenComment);
+    await page.locator('.gw-main[aria-pressed="true"]').click();
+    await ball.waitFor();
+    await ball.click();
+    await samePageComment.waitFor();
+    assert.equal(await samePageComment.inputValue(), expectedReopenComment);
+    await page.getByText('已添加 1 个附件。', { exact: true }).waitFor();
+
     const deleteButton = page.getByRole('button', { name: '删除 Gist', exact: true });
     const deletePrompt = page.getByRole('dialog', { name: '永久删除 Gist？', exact: true });
     await more.click();
