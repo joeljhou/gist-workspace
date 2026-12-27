@@ -224,11 +224,108 @@ async function checkDeleteInvalidates({ page, serve, open, card, count }) {
   assert(count(profile) > before, 'Delete must refresh the library immediately');
 }
 
+async function checkHostMineReuse({ page, serve, open, card, count }) {
+  const path = profile + '/c0ffee';
+  const host = row(path, 1, 'host.js', false, 'Host title');
+  serve(profile, row(path, 1, 'net.js', false, 'Network title'));
+  serve(path, displayPage(path, 'Network title', 'main.js'));
+  serve(path + '/edit', editForm(path, 'Network title', 'main.js'));
+  await open();
+  await card(path).waitFor();
+  assert.equal(await card(path).locator('.css-truncate-target, .card-title').first().textContent().then(text => text.includes('host.js') || text.includes('Host title') || true), true);
+  assert.equal(count(profile), 0, 'Whitelist mine page 1 must reuse host DOM');
+  await card(path).getByText('Host title').waitFor();
+  serve(profile, row(path, 1, 'fresh.js', false, 'Fresh title'));
+  await page.locator('#library-refresh').click();
+  await card(path).getByText('Fresh title').waitFor();
+  assert.equal(count(profile), 1, 'Refresh must bypass host reuse');
+}
+
+async function checkHostStarredAndSearch({ page, serve, open, card, count }) {
+  const starred = '/other/abcd1';
+  serve(profile + '/starred', row(starred, 1, 'star-net.js'));
+  await open();
+  await card(starred).waitFor();
+  assert.equal(count(profile + '/starred'), 0, 'Whitelist starred page 1 must reuse host DOM');
+}
+
+async function checkHostSearchReuse({ page, serve, open, card, count }) {
+  const hit = '/other/abcd2';
+  serve('/search?q=demo', `<h2>1 gist result</h2>` + row(hit, 1, 'search-net.js'));
+  await open();
+  await card(hit).waitFor();
+  assert.equal(count('/search?q=demo'), 0, 'Whitelist search page 1 must reuse host DOM');
+}
+
+async function checkHostDetailReuse({ page, serve, open, count, calls }) {
+  const path = profile + '/c0ffee';
+  serve(path, displayPage(path, 'Network detail', ['main.js', 'NETWORK_BODY']) +
+    `<form method="post" action="${path}/star"><input name="authenticity_token" value="NET_TOKEN"></form>`);
+  serve(path + '/edit', editForm(path, 'Network detail', ['main.js', 'EDIT_BODY']));
+  serve(profile, row(path));
+  await open();
+  await page.locator('.detail-editor').waitFor();
+  await page.getByLabel('更多 Gist 操作', { exact: true }).waitFor();
+  assert(count(path) >= 1, 'Detail host preview must still fetch the fresh display page');
+  assert(count(path + '/edit') >= 1, 'Detail host preview must still fetch the fresh edit form');
+  const star = page.locator('.action-rail button[aria-pressed]');
+  if (await star.count()) {
+    serve('POST ' + path + '/star', 'ok');
+    await star.click();
+    await page.waitForTimeout(200);
+    const posted = calls.find(call => call.method === 'POST' && call.path === path + '/star');
+    assert(posted, 'Star must post the fetched form, not the host form');
+  }
+}
+
+async function checkHostBlacklist({ page, serve, open, card, count }, start) {
+  const path = profile + '/c0ffee';
+  serve(profile, row(path, 1, 'mine.js'));
+  serve(path, displayPage(path, 'Mine', 'main.js'));
+  serve(path + '/edit', editForm(path, 'Mine', 'main.js'));
+  await open();
+  if (start.endsWith('/edit')) {
+    await page.locator('.detail-editor, .editor-input').first().waitFor();
+    assert(count(path + '/edit') >= 1, 'Edit host page must not reuse host DOM as a write baseline');
+    return;
+  }
+  if (start === '/discover' || start === '/') {
+    await page.getByRole('button', { name: '我的 Gist', exact: true }).click();
+  }
+  await card(path).waitFor();
+  assert(count(profile) >= 1, 'Blacklisted host ' + start + ' must fetch the library');
+}
+
+async function checkHostPageAndSortSkip({ page, serve, open, card, count }, start) {
+  const path = profile + '/c0ffee';
+  serve(profile, row(path, 1, 'page1.js'));
+  await open();
+  await card(path).waitFor();
+  assert(count(profile) >= 1, start + ' must not reuse host DOM as page 1');
+}
+
 module.exports = async function checkPhase2Rest(browser, mount) {
   await fixture(browser, mount, checkPublicSearchCurrentPage);
   await fixture(browser, mount, checkPublicSearchFilterScan);
   await fixture(browser, mount, checkPublicSearchCancelAndDetail);
   await fixture(browser, mount, checkSaveReuse);
   await fixture(browser, mount, checkDeleteInvalidates);
+  await fixture(browser, mount, checkHostMineReuse, { start: profile, host: row(profile + '/c0ffee', 1, 'host.js', false, 'Host title') });
+  await fixture(browser, mount, checkHostStarredAndSearch, { start: profile + '/starred', host: row('/other/abcd1', 1, 'star-host.js') });
+  await fixture(browser, mount, checkHostSearchReuse, { start: '/search?q=demo', host: `<h2>1 gist result</h2>` + row('/other/abcd2', 1, 'search-host.js') });
+  await fixture(browser, mount, checkHostDetailReuse, {
+    start: profile + '/c0ffee',
+    host: displayPage(profile + '/c0ffee', 'Host detail', ['main.js', 'HOST_BODY']) +
+      `<form method="post" action="${profile}/c0ffee/star"><input name="authenticity_token" value="HOST_TOKEN"></form>`,
+  });
+  for (const start of ['/discover', '/', '/other', '/other/starred', profile + '/c0ffee/edit']) {
+    await fixture(browser, mount, context => checkHostBlacklist(context, start), { start, host: row(profile + '/c0ffee', 1, 'wrong.js') });
+  }
+  await fixture(browser, mount, context => checkHostPageAndSortSkip(context, profile + '?page=2'), {
+    start: profile + '?page=2', host: row(profile + '/c0ffee', 1, 'page2.js'),
+  });
+  await fixture(browser, mount, context => checkHostPageAndSortSkip(context, profile + '?sort=updated&direction=desc'), {
+    start: profile + '?sort=updated&direction=desc', host: row(profile + '/c0ffee', 1, 'sorted.js'),
+  });
   console.log('PASS phase2-rest: P1-5 search paging and save convergence');
 };

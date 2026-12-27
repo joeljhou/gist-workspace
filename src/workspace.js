@@ -404,15 +404,50 @@
     };
   }
 
-  async function readLibrary(path, scope, sort, signal) {
+  let hostReuseAvailable = true;
+  let openingHostReuse = false;
+
+  function invalidateHostReuse() {
+    hostReuseAvailable = false;
+    openingHostReuse = false;
+  }
+
+  function takeHostReuse() {
+    if (!hostReuseAvailable || !openingHostReuse) return false;
+    hostReuseAvailable = false;
+    openingHostReuse = false;
+    return Boolean(login) && !reads.frozen && sameLogin(hostLogin() || '', login);
+  }
+
+  function hostPageIsFirst() {
+    const params = new URLSearchParams(location.search);
+    const page = params.get('page') || params.get('p');
+    return page == null || page === '' || page === '1';
+  }
+
+  function hostLibraryParamsMatch(sort) {
+    const params = new URLSearchParams(location.search);
+    const [, field, direction] = librarySorts[sort] || librarySorts['created-desc'];
+    const hostSort = params.get('sort') || 'created';
+    const hostDirection = params.get('direction') || 'desc';
+    return hostSort === field && hostDirection === direction;
+  }
+
+  function hostSearchParamsMatch(query, sort) {
+    const params = new URLSearchParams(location.search);
+    const [, field, direction] = searchSorts[sort] || searchSorts.best;
+    return (params.get('q') || '').trim() === String(query || '').trim() &&
+      (params.get('s') || '') === (field || '') &&
+      (params.get('o') || '') === (direction || '');
+  }
+
+  function hostHasListingMarkup(doc) {
+    return Boolean(doc.querySelector('.gist-snippet, .pagination, .paginate-container, .blankslate'));
+  }
+
+  function parseLibraryDocument(doc, url, scope, sort) {
     const root = scope === 'starred' ? starredPath : profilePath;
-    const requestUrl = sameSite(path || root);
-    const [, field, direction] = librarySorts[sort];
-    if (sort !== 'created-desc') {
-      requestUrl.searchParams.set('direction', direction);
-      requestUrl.searchParams.set('sort', field);
-    }
-    const { doc, url } = await requestPage(requestUrl, { signal, rank: priority.page });
+    const [, , direction] = librarySorts[sort];
     const rows = [...doc.querySelectorAll('.gist-snippet')];
     const page = Number(url.searchParams.get('page')) || 1;
     const next = [...doc.querySelectorAll('a[rel="next"], .pagination a, .paginate-container a, a[href*="page="], a[href*="since="]')]
@@ -426,6 +461,78 @@
       })?.target.href;
     const items = rows.map(listingItem).filter(item => item && (scope === 'starred' || sameLogin(item.owner, login)));
     return { items, next };
+  }
+
+  function hostLibrarySnapshot(scope, sort) {
+    const root = scope === 'starred' ? starredPath : profilePath;
+    if (normalizedPathname(location.pathname) !== normalizedPathname(root)) return null;
+    if (!hostPageIsFirst() || !hostLibraryParamsMatch(sort) || !hostHasListingMarkup(document)) return null;
+    return parseLibraryDocument(document, new URL(location.href), scope, sort);
+  }
+
+  function parsePublicDocument(doc, request) {
+    const seen = new Set();
+    const items = [...doc.querySelectorAll('.gist-snippet')].map(listingItem).filter(item => {
+      if (!item?.isPublic) return false;
+      const key = listingKey(item.path);
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+    const count = [...doc.querySelectorAll('h2, h3')]
+      .map(node => node.textContent.trim().match(/^([\d,]+) gist results?$/i)).find(Boolean);
+    if (count) request.total = Number(count[1].replace(/,/g, ''));
+    const marker = doc.querySelector('.pagination [data-total-pages]');
+    request.pages = Number(marker?.dataset.totalPages) || request.pages;
+    return { items: items.map(item => {
+      const key = listingKey(item.path);
+      if (!request.byPath.has(key)) request.byPath.set(key, item);
+      return request.byPath.get(key);
+    }) };
+  }
+
+  function hostSearchSnapshot(request, page) {
+    if (page !== 1) return null;
+    if (normalizedPathname(location.pathname) !== '/search' || !hostPageIsFirst()) return null;
+    if (!hostSearchParamsMatch(request.query, request.sort) || !hostHasListingMarkup(document)) return null;
+    return parsePublicDocument(document, request);
+  }
+
+  function hostDetailPreview(path) {
+    const current = normalizedPathname(location.pathname);
+    if (current !== normalizedPathname(path)) return null;
+    if (/\/(?:edit|revisions|stargazers|forks)$/i.test(location.pathname.replace(/\/$/, ''))) return null;
+    if (!document.querySelector('.file, .gisthead, .gist-content')) return null;
+    const files = nativePageFiles(document).map(file => ({
+      name: file.name, anchor: file.anchor, raw: file.raw, markdown: file.markdown,
+      visibleCode: file.visibleCode || '', incomplete: true,
+    }));
+    if (!files.length) return null;
+    const detailsDescription = document.querySelector('.gist-content [itemprop="about"], .gist-content .gist-description, .gist-description');
+    const header = document.querySelector('.gisthead') || document.querySelector('main') || document;
+    return {
+      files,
+      description: detailsDescription?.textContent?.trim() || '',
+      date: header.querySelector('relative-time')?.getAttribute('datetime') || '',
+      avatar: header.querySelector('img.avatar')?.getAttribute('src') || '',
+      isPublic: !secretLabel(header),
+    };
+  }
+
+  async function readLibrary(path, scope, sort, signal, { allowHost = false } = {}) {
+    if (allowHost && !path) {
+      const hosted = hostLibrarySnapshot(scope, sort);
+      if (hosted) return hosted;
+    }
+    const root = scope === 'starred' ? starredPath : profilePath;
+    const requestUrl = sameSite(path || root);
+    const [, field, direction] = librarySorts[sort];
+    if (sort !== 'created-desc') {
+      requestUrl.searchParams.set('direction', direction);
+      requestUrl.searchParams.set('sort', field);
+    }
+    const { doc, url } = await requestPage(requestUrl, { signal, rank: priority.page });
+    return parseLibraryDocument(doc, url, scope, sort);
   }
 
   function readListingFiles(item, doc) {
@@ -1807,6 +1914,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
   function freezeWorkspace() {
     if (reads.frozen) return;
     reads.frozen = true;
+    invalidateHostReuse();
     sessionWrites.abort();
     sessionWrites = new AbortController();
     clearTimeout(reads.wake);
@@ -1877,10 +1985,12 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     dialog.showModal();
     workspaceLauncher.place();
     restoreTabIdentity = showWorkspaceTabIdentity();
+    openingHostReuse = hostReuseAvailable;
     if (reads.frozen) render();
     else if (login && destination === 'library') setScope('language');
     else if (login && destination === 'create') newGist(true, content);
     else openCurrentPage();
+    openingHostReuse = false;
     notifyWorkspaceState();
   }
 
@@ -2202,6 +2312,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
   }
 
   function invalidateLibrary(scope) {
+    invalidateHostReuse();
     if (scope !== 'starred') openedLanguages.clear();
     for (const [source, entry] of libraryCache) {
       if (scope && source !== scope) continue;
@@ -2230,7 +2341,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     try {
       do {
         const path = entry.next;
-        const result = await readLibrary(path, scope, sort, signal);
+        const result = await readLibrary(path, scope, sort, signal, { allowHost: !entry.seen.size && entry.allowHost });
         signal.throwIfAborted();
         if (!entry.seen.size) entry.items = [];
         for (const item of result.items) {
@@ -2272,6 +2383,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       entry = {
         scope, sort, controller: new AbortController(), error: '', baseStatus: 'idle',
         items: entry?.sort === sort ? entry.items : [], paths: new Set(), seen: new Set(), next: null,
+        allowHost: !force && takeHostReuse(),
       };
       libraryCache.set(scope, entry);
     } else {
@@ -2378,25 +2490,8 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
           if (normalizedPathname(responseUrl.pathname) !== '/search' || !sameSemanticRequest(url, responseUrl)) {
             throw uiError(t('GitHub 未返回搜索结果。', 'GitHub did not return search results.'));
           }
-          const seen = new Set();
-          const items = [...doc.querySelectorAll('.gist-snippet')].map(listingItem).filter(item => {
-            if (!item?.isPublic) return false;
-            const key = listingKey(item.path);
-            if (seen.has(key)) return false;
-            seen.add(key);
-            return true;
-          });
-          const count = [...doc.querySelectorAll('h2, h3')]
-            .map(node => node.textContent.trim().match(/^([\d,]+) gist results?$/i)).find(Boolean);
-          if (count) request.total = Number(count[1].replace(/,/g, ''));
-          const marker = doc.querySelector('.pagination [data-total-pages]');
-          request.pages = Number(marker?.dataset.totalPages) || request.pages;
           // The same Gist may occur on more than one changing result page.
-          const result = { items: items.map(item => {
-            const key = listingKey(item.path);
-            if (!request.byPath.has(key)) request.byPath.set(key, item);
-            return request.byPath.get(key);
-          }) };
+          const result = parsePublicDocument(doc, request);
           request.results.set(page, result);
           return result;
         }).finally(() => request.pending.delete(page));
@@ -2497,7 +2592,10 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     request.error = '';
     renderPublicResults(request);
     try {
-      await readPublicPage(request, page);
+      const allowHost = takeHostReuse();
+      const hosted = allowHost && page === 1 && !request.results.has(1) ? hostSearchSnapshot(request, page) : null;
+      if (hosted) request.results.set(1, hosted);
+      else await readPublicPage(request, page);
       if (request !== publicSearch || request.activeLoad !== load) return;
       request.baseStatus = 'complete';
     } catch (error) {
@@ -2690,6 +2788,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     query.addEventListener('compositionend', updateQuery);
     const refresh = iconButton('refresh', t('刷新结果', 'Refresh results'), () => {
       if (refreshingLibrary()) return;
+      invalidateHostReuse();
       if (usingPublicSearch()) {
         openedLanguages.clear();
         pausePublicRefine();
@@ -4345,6 +4444,18 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       isPublic: cached.isPublic, fromCache: true, displayReady: false, actions: null, comments: null,
       openInEditor: edit,
     } : { path, pending: true, openInEditor: edit };
+    if (!cached && !display && takeHostReuse()) {
+      const preview = hostDetailPreview(path);
+      if (preview) {
+        const summary = readDescription(preview.description || item?.title || '');
+        state.detail = {
+          ...summary, path, owner, editable, files: preview.files,
+          date: preview.date || item?.date, avatar: preview.avatar || item?.avatar,
+          isPublic: preview.isPublic, fromCache: true, displayReady: false,
+          actions: null, comments: null, openInEditor: edit,
+        };
+      }
+    } else if (!display) takeHostReuse();
     state.view = 'detail';
     render();
 
