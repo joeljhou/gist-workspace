@@ -1,0 +1,8 @@
+{
+  "extName": {
+    "message": "Gist 工作台"
+  },
+  "extDescription": {
+    "message": "在 GitHub Gist 中浏览、搜索、创建和编辑多文件代码片段、Markdown 和 Prompt。"
+  }
+}

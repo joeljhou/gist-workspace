@@ -1,8 +1,12 @@
 // ==UserScript==
 // @name         Gist 工作台
+// @name:zh-CN   Gist 工作台
+// @name:en      Gist Workspace
 // @namespace    https://gist.github.com/
 // @version      __VERSION__
 // @description  在 GitHub Gist 中浏览、搜索、创建和编辑多文件代码片段、Markdown 和 Prompt。
+// @description:zh-CN  在 GitHub Gist 中浏览、搜索、创建和编辑多文件代码片段、Markdown 和 Prompt。
+// @description:en     Browse, search, create and edit multi-file code snippets, Markdown and prompts on GitHub Gist.
 // @author       joeljhou
 // @homepageURL  https://github.com/joeljhou/gist-workspace
 // @supportURL   https://github.com/joeljhou/gist-workspace/issues

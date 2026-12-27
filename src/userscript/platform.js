@@ -5,7 +5,8 @@
   const selectionLifetime = 120_000;
 
   function open(destination) {
-    return GM_openInTab('https://gist.github.com/#gist-workspace=' + destination, { active: true, insert: true });
+    const path = destination === 'library' ? '/discover' : '/';
+    return GM_openInTab('https://gist.github.com' + path + '#gist-workspace=' + destination, { active: true, insert: true });
   }
 
   function openSelection(content) {
@@ -47,29 +48,39 @@
     takeIntent,
     notifyWorkspaceState() {},
     connectWorkspace(workspace) {
+      const { resolve, menus } = globalThis.gistWorkspaceLocale;
+      let text;
+      let createId;
       let toggleId;
       let launcherId;
       const toggle = workspace ? () => workspace.toggle() : () => open('library');
       function updateWorkspaceMenu() {
         if (toggleId !== undefined) GM_unregisterMenuCommand(toggleId);
-        toggleId = GM_registerMenuCommand(workspace?.isOpen() ? '显示原网页' : '打开 Gist 工作台', toggle);
+        toggleId = GM_registerMenuCommand(workspace?.isOpen() ? text.close : text.open, toggle);
       }
       function updateLauncherMenu() {
         if (launcherId !== undefined) GM_unregisterMenuCommand(launcherId);
         const visible = GM_getValue('launcherVisible', true);
-        launcherId = GM_registerMenuCommand((visible ? '隐藏' : '显示') + ' Gist 悬浮球',
+        launcherId = GM_registerMenuCommand(visible ? text.hide : text.show,
           () => GM_setValue('launcherVisible', !GM_getValue('launcherVisible', true)));
       }
-      GM_registerMenuCommand('创建 Gist', () => {
+      function create() {
         const content = globalThis.gistWorkspaceSelection();
         if (content?.trim()) openSelection(content);
         else if (workspace) workspace.create();
         else open('create');
-      });
+      }
+      function updateMenus() {
+        text = menus[resolve(GM_getValue('locale', null))];
+        if (createId !== undefined) GM_unregisterMenuCommand(createId);
+        createId = GM_registerMenuCommand(text.create, create);
+        updateWorkspaceMenu();
+        updateLauncherMenu();
+      }
+      GM_addValueChangeListener('locale', updateMenus);
       GM_addValueChangeListener('launcherVisible', updateLauncherMenu);
       this.notifyWorkspaceState = updateWorkspaceMenu;
-      updateWorkspaceMenu();
-      updateLauncherMenu();
+      updateMenus();
     },
   };
 })();

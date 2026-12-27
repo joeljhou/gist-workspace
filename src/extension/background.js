@@ -3,21 +3,18 @@
 const toggleMenu = 'gist-workspace-toggle';
 const selectionMenu = 'gist-workspace-create-selection';
 const visibilityMenu = 'gist-workspace-launcher';
-const text = {
-  open: '打开 Gist 工作台',
-  close: '显示原网页',
-  hide: '隐藏 Gist 悬浮球',
-  show: '显示 Gist 悬浮球',
-};
+const { resolve, menus } = globalThis.gistWorkspaceLocale;
 let menuRevision = 0;
 
 async function createMenus() {
+  const { locale } = await chrome.storage.local.get({ locale: null });
+  const text = menus[resolve(locale)];
   await chrome.contextMenus.removeAll();
   const create = options => new Promise(resolve => chrome.contextMenus.create(options, resolve));
   await Promise.all([
     create({ id: toggleMenu, title: text.open, contexts: ['page'] }),
     create({
-      id: selectionMenu, title: '创建 Gist 代码', contexts: ['selection'],
+      id: selectionMenu, title: text.selection, contexts: ['selection'],
       documentUrlPatterns: ['http://*/*', 'https://*/*'],
     }),
     create({ id: visibilityMenu, title: text.hide, contexts: ['action'] }),
@@ -33,10 +30,12 @@ function intentKey(tabId) {
 }
 
 async function openGist(intent = 'library', sourceTab) {
+  const destination = typeof intent === 'string' ? intent : intent?.destination;
+  const url = destination === 'create' ? 'https://gist.github.com/' : 'https://gist.github.com/discover';
   const tab = await chrome.tabs.create({ url: 'about:blank', windowId: sourceTab?.windowId, openerTabId: sourceTab?.id });
   try {
     await chrome.storage.session.set({ [intentKey(tab.id)]: intent });
-    return await chrome.tabs.update(tab.id, { url: 'https://gist.github.com/' });
+    return await chrome.tabs.update(tab.id, { url });
   } catch (error) {
     await chrome.tabs.remove(tab.id).catch(() => {});
     throw error;
@@ -58,16 +57,18 @@ async function askTab(tabId, type, frameId = 0) {
 
 async function refreshMenus() {
   const revision = ++menuRevision;
-  const [[tab], { launcherVisible }] = await Promise.all([
+  const [[tab], { launcherVisible, locale }] = await Promise.all([
     chrome.tabs.query({ active: true, lastFocusedWindow: true }),
-    chrome.storage.local.get({ launcherVisible: true }),
+    chrome.storage.local.get({ launcherVisible: true, locale: null }),
   ]);
+  const text = menus[resolve(locale)];
   const workspace = await askTab(tab?.id, 'gist:workspace-state');
   if (revision !== menuRevision) return;
   await Promise.allSettled([
+    chrome.contextMenus.update(selectionMenu, { title: text.selection }),
     chrome.contextMenus.update(toggleMenu, { title: workspace?.open ? text.close : text.open }),
     chrome.contextMenus.update(visibilityMenu, { title: launcherVisible ? text.hide : text.show }),
-    chrome.action.setTitle({ title: launcherVisible ? 'Gist 工作台' : text.show }),
+    chrome.action.setTitle({ title: launcherVisible ? text.name : text.show }),
   ]);
 }
 
@@ -78,7 +79,7 @@ chrome.tabs.onUpdated.addListener((_id, change, tab) => {
   if (tab.active && change.status === 'complete') void refreshMenus();
 });
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === 'local' && changes.launcherVisible) void refreshMenus();
+  if (area === 'local' && (changes.launcherVisible || changes.locale)) void refreshMenus();
 });
 
 async function toggleWorkspace(tabId) {

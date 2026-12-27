@@ -2,6 +2,8 @@
   'use strict';
 
   const platform = globalThis.gistWorkspacePlatform;
+  const { preferences } = platform;
+  const { menus } = globalThis.gistWorkspaceLocale;
   const hoverDelayMs = 500;
   const hoverExitGraceMs = 160;
   const touchExitGraceMs = 3000;
@@ -9,21 +11,32 @@
   const orbSize = 36;
   const compactLayout = matchMedia('(max-width:550px)');
   const launcherStyles = `
+:host([data-theme="light"]){color-scheme:light}
+:host([data-theme="dark"]){color-scheme:dark}
 .gw-viewport{
-  all:initial;position:fixed;inset:0;z-index:2147483647;pointer-events:none;
+  all:initial;color-scheme:inherit;position:fixed;inset:0;z-index:2147483647;pointer-events:none;
   padding:max(4px,env(safe-area-inset-top)) max(4px,env(safe-area-inset-right))
     max(4px,env(safe-area-inset-bottom)) max(4px,env(safe-area-inset-left));
 }
 .gw-launcher{
   all:initial;position:absolute;right:4px;left:var(--gw-x,auto);top:var(--gw-y,50%);
   width:var(--gw-orb-size);height:var(--gw-orb-size);direction:ltr;pointer-events:none;
-  color:#333;color-scheme:light;font:13px/1.45 system-ui,-apple-system,"PingFang SC",sans-serif;
-  --gw-brand:#e6ff50;--gw-brand-ink:#171b0c;--gw-accent:#607b2d;--gw-tint:#f1f5e8;
+  color:var(--gw-ink);color-scheme:inherit;font:13px/1.45 system-ui,-apple-system,"PingFang SC",sans-serif;
   --gw-orb-size:${orbSize}px;--gw-shortcut-gap:10px;--gw-step:calc(var(--gw-orb-size) + var(--gw-shortcut-gap));
   --gw-orb-shadow:0 0 0 1px #171b0c0a,0 2px 8px #171b0c12;
   --gw-create-y:calc(-1 * var(--gw-step));--gw-settings-y:var(--gw-step);
   --gw-bridge-top:calc(-1 * var(--gw-step));--gw-bridge-bottom:calc(-1 * var(--gw-step));
   --gw-inward:-1;
+}
+.gw-launcher,.gw-panel,.gw-preferences{
+  --gw-brand:#e6ff50;--gw-brand-ink:#171b0c;--gw-accent:#486015;--gw-tint:#eaf3d1;
+  --gw-paper:#fff;--gw-ink:#181c14;--gw-muted:#57604f;--gw-line:#d8ddd0;--gw-bar:#eef1e8;
+  --gw-shadow:0 10px 36px #1b31161c,0 2px 6px #1b31160a;--gw-tip:#292b25;--gw-tip-ink:white;
+}
+:host([data-theme="dark"]) :is(.gw-launcher,.gw-panel,.gw-preferences){
+  --gw-accent:#e4ff56;--gw-tint:#2b341b;--gw-paper:#181a18;--gw-ink:#eff1eb;
+  --gw-muted:#aeb4a8;--gw-line:#343831;--gw-bar:#20221f;--gw-shadow:0 14px 36px #0008;
+  --gw-orb-shadow:0 0 0 1px #454b40,0 2px 8px #0006;--gw-tip:#eff1eb;--gw-tip-ink:#181a18;
 }
 .gw-launcher[data-edge="left"]{--gw-inward:1}
 .gw-launcher[data-shortcuts="below"]{
@@ -41,14 +54,14 @@
 }
 .gw-launcher[data-shortcuts="inward"][data-edge="left"]{--gw-bridge-right:calc(-2 * var(--gw-step))}
 .gw-launcher[data-shortcuts="inward"][data-edge="right"]{--gw-bridge-left:calc(-2 * var(--gw-step))}
-.gw-launcher *, .gw-launcher *::before, .gw-launcher *::after{box-sizing:border-box}
-.gw-launcher[hidden],.gw-launcher [hidden]{display:none!important}
+.gw-panel,:is(.gw-launcher,.gw-panel) *,:is(.gw-launcher,.gw-panel) *::before,:is(.gw-launcher,.gw-panel) *::after{box-sizing:border-box}
+.gw-launcher[hidden],.gw-launcher [hidden],.gw-panel[hidden],.gw-panel [hidden]{display:none!important}
 .gw-launcher::before{content:"";position:absolute;inset:var(--gw-bridge-top) var(--gw-bridge-right,0px) var(--gw-bridge-bottom) var(--gw-bridge-left,0px);pointer-events:none}
 .gw-launcher[data-hover-open]:not([data-orbs-hidden])::before{pointer-events:auto}
 .gw-launcher[data-orbs-hidden] .gw-orb{display:none!important}
-.gw-launcher button{appearance:none;font:inherit;cursor:pointer;color:inherit}
-.gw-launcher button:focus-visible{outline:2px solid var(--gw-accent);outline-offset:-2px}
-.gw-launcher .gw-orb{position:absolute;display:grid;place-items:center;width:var(--gw-orb-size);height:var(--gw-orb-size);padding:0;border:0;border-radius:50%;background:#fff;color:var(--gw-accent);box-shadow:var(--gw-orb-shadow)}
+:is(.gw-launcher,.gw-panel) button{appearance:none;font:inherit;cursor:pointer;color:inherit}
+:is(.gw-launcher,.gw-panel) button:focus-visible{outline:2px solid var(--gw-accent);outline-offset:-2px}
+.gw-launcher .gw-orb{position:absolute;display:grid;place-items:center;width:var(--gw-orb-size);height:var(--gw-orb-size);padding:0;border:0;border-radius:50%;background:var(--gw-paper);color:var(--gw-accent);box-shadow:var(--gw-orb-shadow)}
 .gw-launcher .gw-main{top:0;left:0;opacity:.7;transition:opacity 250ms ease-out;pointer-events:auto;touch-action:none;user-select:none;--gw-tooltip-delay:800ms}
 .gw-launcher:is([data-hover-open],[data-panel-open],[data-pressing]) .gw-main,.gw-main:focus-visible{opacity:1}
 @media(hover:hover){.gw-main:hover{opacity:1}}
@@ -113,20 +126,28 @@
 }
 .gw-slider-icon > span:first-child{--gw-slider-thumb:1px}
 .gw-slider-icon > span:last-child{--gw-slider-thumb:6px}
-.gw-orb::after{content:attr(aria-label);position:absolute;right:calc(100% + 8px);top:50%;transform:translateY(-50%);width:max-content;max-width:max(0px,calc(100vw - 58px));padding:4px min(9px,4vw);border-radius:6px;background:#292b25;color:#fff;font:12px/1.5 system-ui,-apple-system,sans-serif;overflow-wrap:anywhere;pointer-events:none;visibility:hidden;opacity:0}
+.gw-orb::after{content:attr(aria-label);position:absolute;right:calc(100% + 8px);top:50%;transform:translateY(-50%);width:max-content;max-width:max(0px,calc(100vw - 58px));padding:4px min(9px,4vw);border-radius:6px;background:var(--gw-tip);color:var(--gw-tip-ink);font:12px/1.5 system-ui,-apple-system,sans-serif;overflow-wrap:anywhere;pointer-events:none;visibility:hidden;opacity:0}
 .gw-launcher[data-edge="left"] .gw-orb::after{right:auto;left:calc(100% + 8px)}
 .gw-launcher:not([data-panel-open],[data-pressing]) .gw-orb:focus-visible::after{visibility:visible;opacity:1}
 @media(hover:hover){.gw-launcher:not([data-panel-open],[data-pressing]) .gw-orb:hover::after{visibility:visible;opacity:1;transition:visibility 0s var(--gw-tooltip-delay),opacity 0s var(--gw-tooltip-delay)}}
-.gw-panel{position:absolute;left:var(--gw-panel-x,0px);top:var(--gw-panel-y,0px);width:min(var(--gw-panel-size,256px),var(--gw-panel-width,100vw));max-height:var(--gw-panel-height,100dvh);overflow:auto;display:grid;gap:10px;padding:14px;border-radius:20px;background:#fff;box-shadow:2px 10px 24px #0e121614;pointer-events:auto}
+.gw-panel{position:absolute;left:var(--gw-panel-x,0px);top:var(--gw-panel-y,0px);width:min(var(--gw-panel-size,288px),var(--gw-panel-width,100vw));max-height:var(--gw-panel-height,100dvh);overflow:auto;display:grid;gap:10px;padding:14px;border:1px solid var(--gw-line);border-radius:16px;background:var(--gw-paper);box-shadow:var(--gw-shadow);pointer-events:auto;direction:ltr;color:var(--gw-ink);color-scheme:inherit;font:13px/1.45 system-ui,-apple-system,"PingFang SC",sans-serif}
 .gw-panel-header{display:flex;align-items:center;justify-content:space-between;gap:10px;font-weight:650;font-size:14px}
-.gw-panel .gw-dismiss{width:27px;height:27px;border:0;border-radius:50%;background:transparent;color:#666;padding:0;font-size:20px;line-height:1}
-.gw-panel .gw-dismiss:hover{background:#f3f5f6}
-.gw-panel .gw-visibility{display:flex;align-items:center;justify-content:space-between;gap:8px;text-align:left;width:100%;min-height:39px;padding:7px 9px;border:0;border-radius:8px;background:#f6f8f9}
-.gw-panel .gw-visibility:hover{background:#edf1f2}
+.gw-panel .gw-dismiss{width:27px;height:27px;border:0;border-radius:50%;background:transparent;color:var(--gw-muted);padding:0;font-size:20px;line-height:1}
+.gw-panel .gw-dismiss:hover{background:var(--gw-bar)}
+.gw-panel .gw-visibility{display:flex;align-items:center;justify-content:space-between;gap:8px;text-align:left;width:100%;min-height:39px;padding:7px 9px;border:0;border-radius:8px;background:var(--gw-bar)}
+.gw-panel .gw-visibility:hover{background:var(--gw-tint)}
 .gw-toggle-track{width:31px;height:18px;flex:none;padding:2px;border-radius:12px;background:var(--gw-accent);display:flex;justify-content:flex-end}
 .gw-toggle-track::before{content:"";width:14px;height:14px;border-radius:50%;background:#fff}
 .gw-visibility[aria-checked="false"] .gw-toggle-track{justify-content:flex-start;background:#8c8c8c}
-.gw-panel p{margin:0;color:#666;font-size:12px}
+.gw-visibility[aria-checked="true"] .gw-toggle-track::before{background:var(--gw-paper)}
+.gw-preferences{display:grid;gap:10px;color:var(--gw-ink)}
+.gw-preferences .gw-options{display:flex;gap:3px;background:var(--gw-bar);padding:3px;border-radius:10px}
+.gw-preferences .gw-choice{flex:1;min-width:0;cursor:pointer;background:transparent;color:var(--gw-muted);font:600 13px/1.3 system-ui,sans-serif;padding:4px 2px;min-height:32px;border:1px solid transparent;border-radius:7px}
+.gw-preferences .gw-choice:hover{color:var(--gw-accent);background:var(--gw-tint)}
+.gw-preferences .gw-choice[aria-pressed="true"]{background:var(--gw-paper);border-color:var(--gw-line);color:var(--gw-accent);box-shadow:0 1px 3px #0001}
+.gw-preferences .gw-choice:focus-visible{outline:2px solid var(--gw-accent);outline-offset:-2px}
+.gw-preferences .gw-caption{display:block;font-size:12px;color:var(--gw-muted);font-weight:600;margin:0 2px 4px}
+.gw-panel p{margin:0;color:var(--gw-muted);font-size:12px}
 @media(max-width:550px){
   .gw-viewport[data-workspace-open]{padding-top:calc(var(--nav-height) + 4px + env(safe-area-inset-top))}
   .gw-launcher{
@@ -135,7 +156,7 @@
     --gw-disc-shadow:0 2px 9px #1925131c;--gw-close-bg:#e7eae4;--gw-close-ink:#4b5245;
     -webkit-text-size-adjust:100%;text-size-adjust:100%;
   }
-  .gw-viewport[data-workspace-open] .gw-launcher{
+  :host([data-theme="dark"]) .gw-launcher{
     --gw-disc:#242921;--gw-disc-edge:#424a3c;--gw-disc-accent:#d3ea86;--gw-disc-hover:#354229;
     --gw-disc-shadow:0 2px 9px #0006;--gw-close-bg:#41483d;--gw-close-ink:#f1f4eb;
   }
@@ -182,12 +203,17 @@
   .gw-close-icon::after{transform:rotate(-45deg)}
   .gw-panel{--gw-panel-size:244px;gap:6px;padding:8px;border-radius:14px}
   .gw-panel .gw-dismiss{width:44px;height:44px}
-  .gw-panel .gw-visibility{min-height:44px}
+  .gw-panel .gw-visibility,.gw-preferences .gw-choice{min-height:44px}
 }
 @media(max-width:550px) and (hover:none){
   .gw-launcher[data-hover-open]:not([data-orbs-hidden])::before{pointer-events:none}
 }
-@media(prefers-reduced-motion:reduce){.gw-launcher .gw-main,.gw-launcher .gw-shortcut,.gw-shortcut::before{transition:none!important}}
+@media(prefers-reduced-motion:no-preference){
+  .gw-panel{animation:gw-appear 140ms ease-out}
+  .gw-preferences .gw-choice,.gw-panel .gw-visibility{transition:background-color 120ms,color 120ms}
+}
+@keyframes gw-appear{from{opacity:0;transform:translateY(3px)}}
+@media(prefers-reduced-motion:reduce){.gw-launcher *,.gw-launcher *::before,.gw-launcher *::after,.gw-panel,.gw-panel *,.gw-panel *::before,.gw-panel *::after{transition:none!important;animation:none!important}}
 `;
 
   function node(tag, className, text) {
@@ -197,14 +223,97 @@
     return element;
   }
 
-  function control(className, label, handler, text) {
+  function control(className, handler, text) {
     const button = node('button', className, text);
     button.type = 'button';
-    button.setAttribute('aria-label', label);
     button.addEventListener('click', event => {
       if (event.isTrusted) handler(event);
     });
     return button;
+  }
+
+  function watchSetting(key, fallback, apply) {
+    let changed = false;
+    platform.watchSetting(key, value => {
+      changed = true;
+      apply(value === undefined ? fallback : value);
+    });
+    Promise.resolve(platform.readSetting(key, fallback)).then(value => {
+      if (!changed) apply(value);
+    });
+  }
+
+  function preferenceControls() {
+    const container = node('div', 'gw-preferences');
+    const error = node('p');
+    error.setAttribute('role', 'alert');
+    error.hidden = true;
+    function group(key, zh, en, options) {
+      const row = node('div');
+      row.setAttribute('role', 'group');
+      const caption = node('span', 'gw-caption');
+      const choices = node('div', 'gw-options');
+      for (const [value] of options) {
+        const choice = control('gw-choice', async () => {
+          error.hidden = true;
+          try { await preferences.save(key, value); }
+          catch { error.hidden = false; }
+        });
+        choice.dataset.setting = key;
+        choice.value = value;
+        choices.append(choice);
+      }
+      row.append(caption, choices);
+      container.append(row);
+      preferences.subscribe(() => {
+        const chinese = preferences.locale === 'zh-CN';
+        caption.textContent = chinese ? zh : en;
+        row.setAttribute('aria-label', caption.textContent);
+        options.forEach(([value, zhLabel, enLabel], index) => {
+          const choice = choices.children[index];
+          choice.textContent = chinese ? zhLabel : enLabel;
+          choice.setAttribute('aria-label', choice.textContent);
+          choice.setAttribute('aria-pressed', String(preferences[key] === value));
+        });
+        error.textContent = chinese ? '无法保存设置，请重试。' : 'Could not save settings. Try again.';
+      });
+    }
+    group('locale', '语言', 'Language', [['zh-CN', '中文', '中文'], ['en', 'English', 'English']]);
+    group('theme', '主题', 'Theme', [['system', '跟随系统', 'System'], ['light', '浅色', 'Light'], ['dark', '深色', 'Dark']]);
+    container.append(error);
+    return container;
+  }
+
+  function controlPanel({ onDismiss, extra } = {}) {
+    const panel = node('section', 'gw-panel');
+    const panelHeader = node('div', 'gw-panel-header');
+    const title = node('span');
+    const dismiss = control('gw-dismiss', () => onDismiss?.(), '×');
+    panelHeader.append(title, dismiss);
+    let visible = true;
+    const visibility = control('gw-visibility', async () => {
+      await platform.writeSetting('launcherVisible', !visible);
+    });
+    visibility.setAttribute('role', 'switch');
+    visibility.setAttribute('aria-checked', 'true');
+    const visibilityLabel = node('span');
+    visibility.append(visibilityLabel, node('span', 'gw-toggle-track'));
+    panel.append(panelHeader, preferenceControls(), visibility);
+    if (extra) panel.append(...(Array.isArray(extra) ? extra : [extra]));
+    preferences.subscribe(() => {
+      const zh = preferences.locale === 'zh-CN';
+      panel.dataset.theme = preferences.scheme;
+      title.textContent = zh ? '控制面板' : 'Control panel';
+      panel.setAttribute('aria-label', title.textContent);
+      dismiss.setAttribute('aria-label', zh ? '关闭控制面板' : 'Close control panel');
+      visibilityLabel.textContent = zh ? '显示悬浮球' : 'Show floating orb';
+      visibility.setAttribute('aria-label', visibilityLabel.textContent);
+    });
+    watchSetting('launcherVisible', true, next => {
+      visible = next !== false;
+      visibility.setAttribute('aria-checked', String(visible));
+    });
+    return panel;
   }
 
   function mount(root, { open, create }) {
@@ -233,7 +342,7 @@
       clearTimeout(collapseTimer);
       collapseTimer = setTimeout(resetHover, delay);
     }
-    const launcher = control('gw-orb gw-main', '打开 Gist 工作台', event => {
+    const launcher = control('gw-orb gw-main', event => {
       if (suppressClick && (event.detail !== 0 || event.pointerType)) return;
       resetHover();
       open();
@@ -249,33 +358,24 @@
     activeMark.setAttribute('aria-hidden', 'true');
     launcher.append(icon, fallback, activeMark);
 
-    const createButton = control('gw-orb gw-shortcut gw-create', '创建 Gist', () => {
+    const createButton = control('gw-orb gw-shortcut gw-create', () => {
       resetHover();
       create();
     });
     createButton.append(node('span', 'gw-shortcut-icon gw-plus-icon'));
-    const panel = node('section', 'gw-panel');
+    const panel = controlPanel({ onDismiss: () => showPanel(false, { focus: true }) });
     panel.id = 'gw-control-panel';
     panel.hidden = true;
     panel.setAttribute('role', 'dialog');
-    panel.setAttribute('aria-label', '控制面板');
-    const settings = control('gw-orb gw-shortcut gw-settings', '控制面板', () => showPanel(panel.hidden));
+    const settings = control('gw-orb gw-shortcut gw-settings', () => showPanel(panel.hidden));
     settings.setAttribute('aria-expanded', 'false');
     settings.setAttribute('aria-controls', panel.id);
     const settingsIcon = node('span', 'gw-shortcut-icon gw-slider-icon');
     settingsIcon.append(node('span'), node('span'));
     settings.append(settingsIcon);
-    const collapse = control('gw-orb gw-shortcut gw-collapse', '收起快捷操作', collapseShortcuts);
+    const collapse = control('gw-orb gw-shortcut gw-collapse', collapseShortcuts);
     collapse.append(node('span', 'gw-close-icon'));
-    const panelHeader = node('div', 'gw-panel-header');
-    panelHeader.append(node('span', '', '控制面板'), control('gw-dismiss', '关闭控制面板', () => showPanel(false, { focus: true }), '×'));
-    const visibility = control('gw-visibility', '显示悬浮球', async () => {
-      await platform.writeSetting('launcherVisible', !visible);
-    });
-    visibility.setAttribute('role', 'switch');
-    visibility.setAttribute('aria-checked', 'true');
-    visibility.append(node('span', '', '显示悬浮球'), node('span', 'gw-toggle-track'));
-    panel.append(panelHeader, visibility, node('p', '', '隐藏后，可在浏览器工具栏的扩展菜单中选择「显示 Gist 悬浮球」。'));
+    const visibility = panel.querySelector('.gw-visibility');
     element.append(launcher, createButton, settings, collapse, panel);
     viewport.append(element);
     root.append(viewport);
@@ -471,22 +571,25 @@
         else resetHover();
       }
       element.toggleAttribute('data-orbs-hidden', !visible);
-      visibility.setAttribute('aria-checked', String(visible));
       element.hidden = !visible && panel.hidden;
       place();
     }
 
-    function watchSetting(key, fallback, apply) {
-      let changed = false;
-      platform.watchSetting(key, value => {
-        changed = true;
-        apply(value === undefined ? fallback : value);
-      });
-      Promise.resolve(platform.readSetting(key, fallback)).then(value => {
-        if (!changed) apply(value);
-      });
+    function updateLabel() {
+      const active = launcher.getAttribute('aria-pressed') === 'true';
+      launcher.setAttribute('aria-label', active ? (preferences.locale === 'zh-CN' ? '关闭 Gist 工作台' : 'Close Gist Workspace') : menus[preferences.locale].open);
     }
 
+    preferences.subscribe(() => {
+      const zh = preferences.locale === 'zh-CN';
+      root.host.dataset.theme = element.dataset.theme = preferences.scheme;
+      root.host.lang = preferences.locale;
+      updateLabel();
+      createButton.setAttribute('aria-label', menus[preferences.locale].create);
+      collapse.setAttribute('aria-label', zh ? '收起快捷操作' : 'Collapse shortcuts');
+      settings.setAttribute('aria-label', zh ? '控制面板' : 'Control panel');
+      if (!panel.hidden) place();
+    });
     watchSetting('launcherVisible', true, setVisible);
     watchSetting('launcherPosition', null, value => {
       position = value;
@@ -501,14 +604,14 @@
         resetHover();
         showPanel(false);
         element.removeAttribute('data-focus-collapsed');
-        launcher.setAttribute('aria-label', active ? '关闭 Gist 工作台' : '打开 Gist 工作台');
         launcher.setAttribute('aria-pressed', String(active));
+        updateLabel();
         viewport.toggleAttribute('data-workspace-open', active);
       },
     };
   }
 
-  globalThis.gistWorkspaceLauncher = { mount };
+  globalThis.gistWorkspaceLauncher = { mount, preferenceControls, controlPanel };
   const usableGist = location.origin === 'https://gist.github.com' && !/\/(?:raw|archive)(?:\/|$)/.test(location.pathname);
   if (usableGist || document.contentType !== 'text/html') return;
   const host = node('div');

@@ -10,8 +10,11 @@ const samples = require('./language-samples.json');
 
 const origin = 'https://gist.github.com';
 const exhibit = '/fixture/10000';
+const exhibitDescription = 'Language exhibit #Syntax #Demo #Tools #Code #Lang #hidden';
 const created = '/fixture/20000';
 const other = '/other/30000';
+const deletedHelperText = '隐藏后，可在扩展或油猴菜单中选择「显示 Gist 悬浮球」。';
+const deletedHelperPattern = /扩展或油猴菜单|extension or userscript menu/i;
 const dist = path.join(__dirname, '../dist');
 const storageHost = 'github-production-user-asset-6210df.s3.amazonaws.com';
 const imageHost = 'private-user-images.githubusercontent.com';
@@ -36,7 +39,7 @@ const article = (target, description, files, secret, actions = '') => html(`<mai
   <a href="${target}/raw/${encodeURIComponent(name)}">Raw</a>${content.split('\n').map(line => `<div class="blob-code-inner">${escape(line)}</div>`).join('')}</div>`).join('')}</main>`);
 const row = (target, filename, description, snippet, count = 1) => `<div class="gist-snippet">
   <div class="gist-snippet-meta"><a href="${target}"><strong class="css-truncate-target">${escape(filename)}</strong></a>
-  <span class="f6 color-fg-muted">${escape(description)}</span><a href="${target}"><svg class="octicon-code-square"></svg>${count} files</a></div>
+  <relative-time datetime="2026-01-10T09:20:00Z"></relative-time><span class="f6 color-fg-muted">${escape(description)}</span><a href="${target}"><svg class="octicon-code-square"></svg>${count} files</a></div>
   <div class="blob-code-inner">${escape(snippet)}</div></div>`;
 const commentForm = `<form method="post" action="${created}/comments">
   <input type="hidden" name="authenticity_token" value="fixture-comment">
@@ -171,13 +174,14 @@ async function run(mode) {
         response.writeHead(303, { Location: created }).end();
         return;
       }
-      const testList = row(exhibit, '.gitignore', 'Language exhibit #Syntax', '# ignore', files.length);
+      const testList = row(exhibit, '.gitignore', exhibitDescription, '# ignore', files.length);
       if (route === '/') response.end(form('/', '', initialFile));
+      else if (route === '/discover' || route === '/starred' || route === '/forked') response.end(html('<h1>Discover Gists</h1>'));
       else if (route === '/fixture') response.end(html(testList + (saved.size ? row(created, [...saved.values()][0].name, savedTitle, 'Fixture upload', saved.size) : '')));
       else if (route === '/fixture/starred') response.end(html(row(other, 'public.py', 'Saved sample', 'print(42)')));
       else if (route === '/search') response.end(html('<h2>1 gist result</h2>' + row(other, 'public.py', 'Public result', 'print(42)')));
-      else if (route === exhibit) response.end(article(exhibit, 'Language exhibit #Syntax', files, false));
-      else if (route === exhibit + '/edit') response.end(form(exhibit, 'Language exhibit #Syntax', files));
+      else if (route === exhibit) response.end(article(exhibit, exhibitDescription, files, false));
+      else if (route === exhibit + '/edit') response.end(form(exhibit, exhibitDescription, files));
       else if (route === created && saved.size) {
         const posted = comments.map((body, index) => `<div id="gistcomment-${index + 1}" class="js-comment-container">
           <div class="comment-body">${body.split('\n').map(line => {
@@ -193,7 +197,7 @@ async function run(mode) {
     });
     await new Promise(resolve => fixture.listen(0, '127.0.0.1', resolve));
     browser = await chromium.launchPersistentContext(path.join(tmp, 'profile'), {
-      channel: 'chromium', headless: true, executablePath: process.env.GIST_CHROMIUM, viewport: { width: 1280, height: 800 },
+      channel: 'chromium', locale: 'zh-CN', headless: true, executablePath: process.env.GIST_CHROMIUM, viewport: { width: 1280, height: 800 },
       args: [`--load-extension=${extensionDir}`, `--disable-extensions-except=${extensionDir}`, '--no-proxy-server',
         `--host-resolver-rules=MAP gist.github.com 127.0.0.1:${fixture.address().port}, MAP ${storageHost} 127.0.0.1:${fixture.address().port}, MAP ${imageHost} 127.0.0.1:${fixture.address().port}, MAP other.test 127.0.0.1:${fixture.address().port}, MAP * ~NOTFOUND`,
         `--ignore-certificate-errors-spki-list=${certificateHash}`],
@@ -215,7 +219,8 @@ async function run(mode) {
     await page.getByText('Saved sample', { exact: true }).waitFor();
     await page.getByRole('button', { name: '代码库', exact: true }).click();
     await page.getByText('Language exhibit', { exact: true }).waitFor();
-    if (mode === 'chrome') await page.screenshot({ path: path.join(dist, 'chrome-store-screenshot.png') });
+    await checkCard(page);
+    if (mode === 'chrome') await page.screenshot({ path: path.join(dist, 'chrome-store-screenshot.png'), animations: 'disabled' });
     await page.locator('#library-query').fill('fixture');
     await page.getByRole('button', { name: '搜索公开 Gist', exact: true }).click();
     await page.getByText('Public result', { exact: true }).waitFor();
@@ -224,6 +229,7 @@ async function run(mode) {
     assert((await page.locator('.detail-source').textContent()).includes('print(42)'));
     await page.goto(origin + exhibit);
     await ball.click();
+    await checkDetailTheme(page);
     for (const [expected, name] of samples) {
       await page.getByRole('button', { name, exact: true }).click();
       assert.equal(await page.locator('.editor-footer span').first().textContent(), expected, `${mode}: ${name}`);
@@ -233,7 +239,10 @@ async function run(mode) {
       await page.getByRole('button', { name, exact: true }).click();
       await page.getByRole('button', { name: '预览', exact: true }).click();
       await page.locator('.editor-body h1').waitFor();
-      if (name === 'README.md') await page.locator('.editor-body pre .token-keyword').first().waitFor();
+      if (name === 'README.md') {
+        await page.locator('.editor-body pre .token-keyword').first().waitFor();
+        await preview(page, 'markdown-light-zh');
+      }
     }
     await page.getByRole('button', { name: '创建', exact: true }).click();
     const editor = page.getByRole('textbox', { name: '文件内容' });
@@ -248,8 +257,23 @@ async function run(mode) {
     const shellCommand = `printf '%s\\n' ${"'alpha beta delta'\t".repeat(80)}'${'x'.repeat(1700)}'`;
     const shellSource = `${shellCommand}\n# next logical line\n`;
     const markdownSource = '# Fixture Markdown\n\n```bash\n' + shellCommand + '\n```';
+    await choosePreference(page, 'en');
+    const formats = page.getByRole('combobox', { name: 'Languages', exact: true });
+    for (const [query, option] of [['提示词', 'Prompt'], ['plain text', 'Plain Text'], ['纯文本', 'Plain Text'], ['prompt', 'Prompt']]) {
+      await formats.fill(query);
+      await page.getByRole('option', { name: option, exact: true }).waitFor();
+    }
+    await page.keyboard.press('Escape');
+    await choosePreference(page, 'zh-CN');
     await editor.fill('% MATLAB fixture\nA = [1 2; 3 4];');
     await (await editFileName(page, '代码 1.txt', 'sample.m')).press('Tab');
+    const commentToken = page.locator('.edit-highlight .token-comment').first();
+    await commentToken.waitFor();
+    assert.equal(await commentToken.evaluate(el => getComputedStyle(el).color), 'rgb(88, 103, 79)');
+    await preview(page, 'editor-light-zh');
+    await choosePreference(page, 'dark');
+    assert.equal(await commentToken.evaluate(el => getComputedStyle(el).color), 'rgb(164, 178, 150)');
+    await choosePreference(page, 'system');
     await page.getByRole('button', { name: '新增文件', exact: true }).click();
     await editor.fill(markdownSource);
     await (await editFileName(page, '代码 2.txt', 'README.md')).press('Enter');
@@ -375,6 +399,9 @@ async function run(mode) {
     const [attachmentPicker] = await Promise.all([page.waitForEvent('filechooser'), page.getByRole('button', { name: '添加附件' }).click()]);
     await attachmentPicker.setFiles({ name: 'rejected.png', mimeType: 'image/png', buffer: png });
     await page.getByText('1 个附件上传失败。GitHub 拒绝了附件上传（HTTP 422）。', { exact: true }).waitFor();
+    await choosePreference(page, 'en');
+    await page.getByText('1 failed to upload. GitHub rejected the upload (HTTP 422).', { exact: true }).waitFor();
+    await choosePreference(page, 'zh-CN');
     assert.equal(await comment.inputValue(), 'Before\nAfter');
     await page.evaluate(async bytes => {
       const image = new Blob([new Uint8Array(bytes)], { type: 'image/png' });
@@ -405,16 +432,48 @@ async function run(mode) {
     assert.equal(await displayedImage.getAttribute('src'), signedImage);
     assert.equal(await comment.inputValue(), '');
 
-    await page.getByRole('button', { name: '关闭 Gist 工作台', exact: true }).filter({ has: page.locator('img') }).hover();
-    const settings = page.getByRole('button', { name: '控制面板', exact: true });
+    const orbMain = page.locator('.gw-main');
+    const topMenu = page.locator('.preferences-menu');
+    const topTrigger = topMenu.locator('summary');
+    const topPanel = topMenu.locator('> .gw-panel');
+    await orbMain.hover();
+    const settings = page.locator('.gw-settings');
+    assert.equal(await settings.getAttribute('aria-label'), '控制面板');
     await settings.click();
-    const panel = page.getByRole('dialog', { name: '控制面板' });
-    await panel.getByText('隐藏后，可在浏览器工具栏的扩展菜单中选择「显示 Gist 悬浮球」。', { exact: true }).waitFor();
+    const panel = page.locator('#gw-control-panel');
+    await panel.waitFor();
+    assert.equal(await panel.getAttribute('role'), 'dialog');
+    await verifyControlPanel(panel, { english: false, checked: true });
     const visible = panel.getByRole('switch', { name: '显示悬浮球', checked: true });
     const hidden = panel.getByRole('switch', { name: '显示悬浮球', checked: false });
+    if (process.env.GIST_PREVIEWS) await page.locator('dialog[open]').evaluate(el => { el.scrollTop = el.scrollHeight; });
+    await preview(page, 'comments-panel-light-zh');
     await visible.click();
+    await hidden.waitFor();
+    assert.equal(await topPanel.locator('.gw-visibility').getAttribute('aria-checked'), 'false');
     await hidden.click();
     await visible.waitFor();
+    assert.equal(await topPanel.locator('.gw-visibility').getAttribute('aria-checked'), 'true');
+    await page.keyboard.press('Escape');
+    await panel.waitFor({ state: 'hidden' });
+
+    // Verify top-right unified control panel matches floating-orb panel, toggles orb visibility, and dismisses cleanly.
+    assert.equal(await topTrigger.getAttribute('aria-label'), '控制面板');
+    await topTrigger.click();
+    await topPanel.waitFor();
+    await verifyControlPanel(topPanel, { english: false, checked: true });
+    const topSwitch = topPanel.getByRole('switch', { name: '显示悬浮球', exact: true });
+    await topSwitch.click();
+    await orbMain.waitFor({ state: 'hidden' });
+    assert.equal(await topSwitch.getAttribute('aria-checked'), 'false');
+    assert.equal(await panel.locator('.gw-visibility').getAttribute('aria-checked'), 'false');
+    await topSwitch.click();
+    await orbMain.waitFor();
+    assert.equal(await topSwitch.getAttribute('aria-checked'), 'true');
+    assert.equal(await panel.locator('.gw-visibility').getAttribute('aria-checked'), 'true');
+    await topPanel.getByRole('button', { name: '关闭控制面板', exact: true }).click();
+    await topPanel.waitFor({ state: 'hidden' });
+    assert.equal(await topTrigger.evaluate(node => node.getRootNode().activeElement === node), true);
 
     await page.getByRole('button', { name: '编辑', exact: true }).click();
     const readmeTab = page.locator('.draft-tab').filter({ has: page.getByRole('button', { name: 'README.md', exact: true }) });
@@ -472,17 +531,28 @@ async function run(mode) {
     assert.equal(saved.size, 0);
     assert.deepEqual(browserDialogs, []);
 
+    await checkBidirectionalRouting(page);
+
     const external = await browser.newPage();
     await external.goto('https://other.test/');
     const externalBall = external.getByRole('button', { name: '打开 Gist 工作台', exact: true });
     await externalBall.waitFor();
+    await externalBall.hover();
+    const externalCreate = external.getByRole('button', { name: '创建 Gist', exact: true });
+    await externalCreate.waitFor();
+    const [createdFromExternal] = await Promise.all([browser.waitForEvent('page'), externalCreate.click()]);
+    await createdFromExternal.getByRole('textbox', { name: '文件内容', exact: true }).waitFor();
+    assert.equal(createdFromExternal.url(), origin + '/');
+    await createdFromExternal.close();
+
+    await external.bringToFront();
     const [library] = await Promise.all([browser.waitForEvent('page'), externalBall.click()]);
     await library.getByRole('heading', { name: '代码库', exact: true }).waitFor();
-    assert.equal(library.url(), origin + '/');
+    assert.equal(library.url(), origin + '/discover');
     assert.equal(external.url(), 'https://other.test/');
     await checkMobileLibrary(browser, library);
     assert.deepEqual(errors, []);
-    console.log(`PASS ${mode}: desktop and mobile library, search, 52 languages, word wrap and source fidelity, previews, inline renaming, comment image upload and rendering, draft confirmations, publish/delete with cancellation and retry, launcher and routing.`);
+    console.log(`PASS ${mode}: localized desktop and mobile views, light/dark syntax, search, 52-language chip folding, word wrap and source fidelity, previews, inline renaming, comment image upload and rendering, draft confirmations, publish/delete with cancellation and retry, unified control panel, bidirectional URL routing, launcher and routing.`);
   } finally {
     await browser?.close();
     fixture?.close();
@@ -490,11 +560,245 @@ async function run(mode) {
   }
 }
 
+async function preview(page, name) {
+  if (process.env.GIST_PREVIEWS) {
+    await page.screenshot({ path: path.join(process.env.GIST_PREVIEWS, name + '.png'), animations: 'disabled' });
+  }
+}
+
+async function verifyControlPanel(panel, { english, checked }) {
+  const header = english ? 'Control panel' : '控制面板';
+  const dismissLabel = english ? 'Close control panel' : '关闭控制面板';
+  const switchLabel = english ? 'Show floating orb' : '显示悬浮球';
+  assert.equal(await panel.locator('.gw-panel-header span').textContent(), header);
+  assert.equal(await panel.getByRole('button', { name: dismissLabel, exact: true }).textContent(), '×');
+  assert.deepEqual(await panel.locator('.gw-choice').allTextContents(),
+    english ? ['中文', 'English', 'System', 'Light', 'Dark'] : ['中文', 'English', '跟随系统', '浅色', '深色']);
+  assert.equal(await panel.getByRole('switch', { name: switchLabel, exact: true }).getAttribute('aria-checked'), String(checked));
+  const text = await panel.textContent();
+  assert(!text.includes(deletedHelperText), 'Deleted Chinese hide helper text must not appear');
+  assert(!deletedHelperPattern.test(text), 'Deleted hide helper text must not appear');
+  assert.equal(await panel.locator('p:visible').count(), 0);
+}
+
+async function checkBidirectionalRouting(page) {
+  const openOrb = () => page.getByRole('button', { name: '打开 Gist 工作台', exact: true });
+  const closeOrb = () => page.locator('.gw-main[aria-pressed="true"]');
+
+  // Open on /discover → 代码库 → switch to 我的 Gist → close via floating orb → /fixture
+  await page.goto(origin + '/discover');
+  await openOrb().click();
+  await page.getByRole('heading', { name: '代码库', exact: true }).waitFor();
+  await page.getByRole('button', { name: '我的 Gist', exact: true }).click();
+  await page.getByRole('heading', { name: '我的 Gist', exact: true }).waitFor();
+  await Promise.all([page.waitForURL(origin + '/fixture'), closeOrb().click()]);
+  await openOrb().waitFor();
+
+  // Reopen on /fixture → 我的 Gist → switch to 我的收藏 → close → /fixture/starred
+  await openOrb().click();
+  await page.getByRole('heading', { name: '我的 Gist', exact: true }).waitFor();
+  await page.getByRole('button', { name: '我的收藏', exact: true }).click();
+  await page.getByRole('button', { name: '打开 Saved sample', exact: true }).waitFor();
+  await Promise.all([page.waitForURL(origin + '/fixture/starred'), closeOrb().click()]);
+  await openOrb().waitFor();
+
+  // Reopen on /fixture/starred → 我的收藏 → switch to 创建 → close → /
+  await openOrb().click();
+  await page.getByRole('heading', { name: '我的收藏', exact: true }).waitFor();
+  await page.getByRole('button', { name: '打开 Saved sample', exact: true }).waitFor();
+  await page.getByRole('button', { name: '创建', exact: true }).click();
+  await page.getByRole('textbox', { name: '文件内容', exact: true }).waitFor();
+  await Promise.all([page.waitForURL(origin + '/'), closeOrb().click()]);
+  await openOrb().waitFor();
+
+  // Reopen on / → Create view → switch to 代码库 + public search with sort → close → /search?q=fixture&s=stars&o=desc
+  await openOrb().click();
+  await page.getByRole('textbox', { name: '文件内容', exact: true }).waitFor();
+  await page.getByRole('button', { name: '代码库', exact: true }).click();
+  await page.getByRole('heading', { name: '代码库', exact: true }).waitFor();
+  await page.locator('#library-query').fill('fixture');
+  await page.getByRole('button', { name: '搜索公开 Gist', exact: true }).click();
+  await page.getByRole('button', { name: '打开 Public result', exact: true }).waitFor();
+  await page.locator('#library-sort summary').click();
+  await page.getByRole('menuitemradio', { name: '星标最多', exact: true }).click();
+  await page.getByRole('button', { name: '打开 Public result', exact: true }).waitFor();
+  await Promise.all([page.waitForURL(origin + '/search?q=fixture&s=stars&o=desc'), closeOrb().click()]);
+  await openOrb().waitFor();
+
+  // Reopen on /search?q=fixture&s=stars&o=desc → 代码库 with public search & sort preserved → close stays on same URL
+  await openOrb().click();
+  await page.getByRole('heading', { name: '代码库', exact: true }).waitFor();
+  await page.getByRole('button', { name: '打开 Public result', exact: true }).waitFor();
+  assert.equal(await page.locator('#library-query').inputValue(), 'fixture');
+  assert.match(await page.locator('#library-sort summary').textContent(), /星标最多/);
+  await page.getByRole('button', { name: '清除搜索', exact: true }).click();
+  await page.getByText('Language exhibit', { exact: true }).waitFor();
+  await Promise.all([page.waitForURL(origin + '/discover'), closeOrb().click()]);
+  await openOrb().waitFor();
+
+  // Reopen on /discover → open detail exhibit → close → /fixture/10000 → reopen → detail → edit → close → /fixture/10000/edit → reopen → edit
+  await openOrb().click();
+  await page.getByRole('button', { name: '打开 Language exhibit', exact: true }).click();
+  await page.getByRole('button', { name: '.gitignore', exact: true }).waitFor();
+  await Promise.all([page.waitForURL(origin + exhibit), closeOrb().click()]);
+  await openOrb().waitFor();
+
+  await openOrb().click();
+  await page.getByRole('button', { name: '.gitignore', exact: true }).waitFor();
+  await page.getByRole('button', { name: '编辑', exact: true }).click();
+  await page.getByRole('button', { name: '保存修改', exact: true }).waitFor();
+  await Promise.all([page.waitForURL(origin + exhibit + '/edit'), closeOrb().click()]);
+  await openOrb().waitFor();
+
+  await openOrb().click();
+  await page.getByRole('button', { name: '保存修改', exact: true }).waitFor();
+  await closeOrb().click();
+  await openOrb().waitFor();
+  assert.equal(page.url(), origin + exhibit + '/edit');
+
+  // Global /starred and /forked map to Code Library, not My Starred / My Gists.
+  for (const globalPath of ['/starred', '/forked']) {
+    await page.goto(origin + globalPath);
+    await openOrb().click();
+    await page.getByRole('heading', { name: '代码库', exact: true }).waitFor();
+    await Promise.all([page.waitForURL(origin + '/discover'), closeOrb().click()]);
+    await openOrb().waitFor();
+  }
+}
+
+async function choosePreference(page, value) {
+  const menu = page.locator('.preferences-menu');
+  await menu.locator('summary').click();
+  const option = menu.locator('button[value="' + value + '"]');
+  await option.click();
+  await menu.locator('button[value="' + value + '"][aria-pressed="true"]').waitFor();
+  await page.keyboard.press('Escape');
+  await menu.locator('> .gw-panel').waitFor({ state: 'hidden' });
+}
+
+async function checkCard(page) {
+  const card = page.locator('.card[data-path="' + exhibit + '"]');
+  const toggle = card.locator('.chip-toggle');
+  const languages = card.locator('.language:visible');
+  const tags = card.locator('.tag-chip:not(.chip-toggle):visible');
+  await card.locator('.language').nth(51).waitFor({ state: 'attached' });
+  assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
+  assert.equal(await toggle.textContent(), '+52');
+  assert.equal(await languages.count(), 3);
+  assert.equal(await tags.count(), 3);
+  await toggle.click();
+  assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
+  assert.equal(await toggle.textContent(), '收起');
+  assert.deepEqual(await languages.allTextContents(), samples.map(([name]) => name));
+  assert.equal(await tags.count(), 6);
+  await choosePreference(page, 'en');
+  assert.equal(await toggle.textContent(), 'Less');
+  assert.equal(await page.locator('#library-count').textContent(), '1 gist');
+  assert.equal(await page.locator('.card-stat').first().getAttribute('title'), 'Stars 0');
+  assert.match(await card.locator('.card-meta time').getAttribute('title'), /^Created .+ · .+/);
+  await toggle.click();
+  assert.equal(await languages.count(), 3);
+  const query = page.locator('#library-query');
+  await query.fill('Dockerfile #hidden');
+  await card.waitFor();
+  await query.fill('');
+  await card.locator('.share-chip').click();
+  const share = page.getByRole('dialog', { name: 'Share Gist' });
+  await share.getByRole('textbox', { name: 'Share content' }).waitFor();
+  await share.locator('summary').click();
+  await share.getByRole('menuitemradio', { name: 'Embed' }).click();
+  assert.match(await share.locator('input').inputValue(), /^<script src=/);
+  await page.keyboard.press('Escape');
+  await page.emulateMedia({ colorScheme: 'dark' });
+  await page.locator('dialog[data-theme="dark"]').waitFor();
+  await page.locator('dialog[open]').evaluate(el => { el.scrollTop = 0; });
+  await page.mouse.move(1, 1);
+  await preview(page, 'library-dark-en');
+  if (process.env.GIST_PREVIEWS) {
+    await page.locator('.preferences-menu summary').click();
+    await preview(page, 'settings-dark-en');
+    await page.keyboard.press('Escape');
+  }
+  await choosePreference(page, 'zh-CN');
+  await page.emulateMedia({ colorScheme: 'light' });
+  await page.locator('dialog[data-theme="light"]').waitFor();
+  await preview(page, 'library-light-zh');
+}
+
+async function checkDetailTheme(page) {
+  await page.getByRole('button', { name: 'javascript-demo.js', exact: true }).click();
+  const keyword = page.locator('.detail-source .token-keyword').first();
+  const color = () => keyword.evaluate(node => getComputedStyle(node).color);
+  await choosePreference(page, 'en');
+  assert.equal(await page.locator('.editor-footer span').last().textContent(), '3 of 52 files');
+  assert.equal(await color(), 'rgb(29, 78, 172)');
+  await preview(page, 'detail-light-en');
+  await choosePreference(page, 'dark');
+  assert.equal(await color(), 'rgb(137, 186, 250)');
+  await page.getByRole('button', { name: 'Back to list' }).waitFor();
+  await page.getByRole('button', { name: 'Wrap', exact: true }).waitFor();
+  await choosePreference(page, 'system');
+  await choosePreference(page, 'zh-CN');
+}
+
+async function checkCompactSettings(page, width, mobile) {
+  const menu = page.locator('.preferences-menu');
+  const topPanel = menu.locator('> .gw-panel');
+  await menu.locator('summary').click();
+  await topPanel.waitFor();
+  const bounds = await topPanel.boundingBox();
+  assert(bounds.x >= 0 && bounds.x + bounds.width <= width);
+  assert.equal(await topPanel.locator('button').evaluateAll(nodes => nodes.every(node => node.offsetHeight >= 44)), true);
+  await verifyControlPanel(topPanel, { english: false, checked: true });
+  const compactProfile = topPanel.locator('.compact-profile');
+  if (width <= 389) {
+    assert.equal(await compactProfile.isVisible(), true, 'Compact profile link should be visible at ' + width);
+    assert.equal(await compactProfile.textContent(), '@fixture ↗');
+    assert((await compactProfile.boundingBox()).height >= 44);
+  } else {
+    assert.equal(await compactProfile.isVisible(), false, 'Compact profile link should stay hidden at ' + width);
+  }
+  await topPanel.locator('[value="en"]').click();
+  await verifyControlPanel(topPanel, { english: true, checked: true });
+  await topPanel.getByRole('button', { name: 'Close control panel', exact: true }).click();
+  await topPanel.waitFor({ state: 'hidden' });
+  assert.equal(await menu.locator('summary').evaluate(node => node.getRootNode().activeElement === node), true);
+  await page.getByRole('heading', { name: 'Library', exact: true }).waitFor();
+  const nav = page.locator('.nav');
+  assert(await nav.evaluate(el => el.scrollWidth === el.clientWidth), 'English navigation fits at ' + width);
+  await page.locator('.library-filter-toggle').click();
+  await page.getByRole('button', { name: 'Languages', exact: true }).waitFor();
+  assert(await nav.evaluate(el => el.closest('dialog').scrollWidth === innerWidth));
+  if (process.env.GIST_PREVIEWS) {
+    // Playwright's page.screenshot resets custom CDP mobile metrics.
+    const { data } = await mobile.send('Page.captureScreenshot');
+    await fs.writeFile(path.join(process.env.GIST_PREVIEWS, 'mobile-' + width + '-en.png'), Buffer.from(data, 'base64'));
+  }
+  await page.locator('.library-filter-toggle').click();
+  const chip = page.locator('.chip-toggle').first();
+  assert((await chip.boundingBox()).height >= 44);
+  await chip.click();
+  assert.equal(await chip.textContent(), 'Less');
+  assert(await nav.evaluate(el => el.closest('dialog').scrollWidth === innerWidth));
+  await chip.click();
+  await page.locator('.gw-main').hover();
+  await page.locator('.gw-settings').click();
+  const panel = page.getByRole('dialog', { name: 'Control panel' });
+  await verifyControlPanel(panel, { english: true, checked: true });
+  const panelBox = await panel.boundingBox();
+  assert(panelBox.x >= 0 && panelBox.x + panelBox.width <= width);
+  assert(await panel.evaluate(el => el.scrollWidth === el.clientWidth &&
+    [...el.querySelectorAll('button')].every(button => button.offsetHeight >= 44)));
+  await panel.locator('button[value="zh-CN"]').click();
+  await page.keyboard.press('Escape');
+  await page.getByRole('heading', { name: '代码库', exact: true }).waitFor();
+}
+
 async function checkMobileLibrary(browser, page) {
   const mobile = await browser.newCDPSession(page);
   const card = page.locator('.card').first();
   await card.waitFor();
-  for (const [width, height] of [[375, 667], [390, 664], [430, 776], [440, 830]]) {
+  for (const [width, height] of [[320, 640], [375, 667], [390, 664], [430, 776], [440, 830]]) {
     await mobile.send('Emulation.setDeviceMetricsOverride', { width, height, mobile: true, deviceScaleFactor: 1 });
     await page.waitForFunction(expected => {
       const orb = document.querySelector('#gist-workspace-extension').shadowRoot.querySelector('dialog .gw-main');
@@ -513,7 +817,18 @@ async function checkMobileLibrary(browser, page) {
       };
     });
     assert.deepEqual(layout, { width, scrollWidth: width, previewInView: true, launcherHeight: 44, launcherBesideCard: true, navigationFits: true });
+    if (width === 320 || width === 390) await checkCompactSettings(page, width, mobile);
   }
+  await choosePreference(page, 'en');
+  await page.locator('.card-title').first().click();
+  await page.getByRole('button', { name: 'README.md', exact: true }).click();
+  await page.getByRole('button', { name: 'Preview', exact: true }).click();
+  const compactDialog = page.locator('dialog[open]');
+  assert(await compactDialog.evaluate(el => el.scrollWidth === el.clientWidth));
+  assert(await page.locator('.editor-tools').evaluate(el =>
+    [...el.children].every(tool => tool.offsetHeight >= 44 && tool.getBoundingClientRect().right <= innerWidth)));
+  await page.getByRole('button', { name: 'Back to list', exact: true }).click();
+  await choosePreference(page, 'zh-CN');
   const filters = page.getByRole('button', { name: /^筛选/ });
   const language = page.getByRole('button', { name: /^编程语言/ });
   await language.waitFor({ state: 'hidden' });
@@ -550,7 +865,7 @@ async function checkMobileLibrary(browser, page) {
   const orb = page.locator('.gw-main');
   const workspace = page.getByRole('dialog', { name: 'Gist 工作台', exact: true });
   const collapse = page.getByRole('button', { name: '收起快捷操作', exact: true });
-  const settings = page.getByRole('button', { name: '控制面板', exact: true });
+  const settings = page.locator('.gw-settings');
   const create = page.locator('.gw-create');
   await collapse.waitFor({ state: 'hidden' });
   await mobile.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [await centerOf(orb)] });
@@ -574,7 +889,7 @@ async function checkMobileLibrary(browser, page) {
   assert.equal(await orb.getAttribute('aria-pressed'), 'true', 'A drag in the open workspace must not toggle it');
   assert.equal(await workspace.evaluate(node => node.scrollTop), scrollBeforeDrag, 'Dragging the orb must not scroll the workspace');
   assert((await page.locator('.card').first().boundingBox()).x >= left.x + left.width);
-  await orb.click();
+  await Promise.all([page.waitForURL(origin + '/fixture'), orb.click()]);
   await page.getByRole('button', { name: '打开 Gist 工作台', exact: true }).waitFor();
   assert.equal((await orb.boundingBox()).x, 4);
   await dragTouchOrb(mobile, orb, 439, 825);
@@ -582,7 +897,7 @@ async function checkMobileLibrary(browser, page) {
   assert.deepEqual([right.x + right.width, right.y + right.height], [436, 826]);
   assert.equal(await orb.getAttribute('aria-pressed'), 'false', 'A drag on the native page must not open the workspace');
   await orb.click();
-  await page.getByRole('heading', { name: '代码库', exact: true }).waitFor();
+  await page.getByRole('heading', { name: '我的 Gist', exact: true }).waitFor();
   assert.equal((await orb.boundingBox()).x + right.width, 436);
 
   await mobile.send('Emulation.setDeviceMetricsOverride', { width: 440, height: 320, mobile: true, deviceScaleFactor: 1 });
@@ -594,7 +909,7 @@ async function checkMobileLibrary(browser, page) {
   await page.mouse.wheel(0, 160);
   await page.waitForFunction(() => document.querySelector('#gist-workspace-extension').shadowRoot.querySelector('dialog[open]').scrollTop > 0);
   assert.equal(await orb.getAttribute('aria-pressed'), 'true');
-  await page.getByRole('heading', { name: '代码库', exact: true }).waitFor();
+  await page.getByRole('heading', { name: '我的 Gist', exact: true }).waitFor();
 }
 
 async function dragTouchOrb(mobile, orb, x, y) {

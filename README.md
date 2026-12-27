@@ -8,7 +8,8 @@
 - 在普通网页上，点击悬浮球进入代码库。悬停后可快速创建 Gist 或打开控制面板。
 - 在 GitHub Gist 页面，可通过悬浮球或浏览器菜单打开工作台或切回原网页。
 - 选中网页代码或文本后，Chrome 扩展的网页右键菜单会提供「创建 Gist 代码」。油猴版可从 Tampermonkey 菜单选择「创建 Gist」。选区会填入新标签页的草稿，保存时才提交给 GitHub Gist。
-- 在控制面板关闭「显示悬浮球」即可隐藏。隐藏后，可在浏览器工具栏的扩展菜单中选择「显示 Gist 悬浮球」。
+- 在顶栏的「语言和主题」或悬浮球控制面板中切换中文、英文，以及跟随系统、浅色或深色主题。首次使用时，界面语言随浏览器，主题随系统。设置会同步到同一版本已打开的标签页。
+- 在控制面板关闭「显示悬浮球」即可隐藏。隐藏后，可在浏览器扩展或油猴菜单中选择「显示 Gist 悬浮球」。
 
 ## 安装
 
@@ -26,6 +27,6 @@ python3 scripts/build.py
 node --check dist/gist-workspace.user.js
 ```
 
-`src/workspace.js` 和 `src/launcher.js` 是两端共用的源码。平台适配分别在 `src/userscript` 和 `src/extension`，版本号取自 `version.json`。构建产出在 `dist/`。
+`src/workspace.js` 和 `src/launcher.js` 是两端共用的界面源码，语言识别和偏好设置分别在 `src/locale.js` 和 `src/preferences.js`。平台适配分别在 `src/userscript` 和 `src/extension`，版本号取自 `version.json`。构建产出在 `dist/`。
 
 测试通过本机 HTTPS 固件模拟 GitHub 页面、表单和请求。运行方式见 [测试说明](tests/README.md)。第三方依赖的许可证和来源见 [第三方代码](docs/third-party.md)，数据处理说明见 [隐私政策](PRIVACY.md)。

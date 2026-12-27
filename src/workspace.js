@@ -4,6 +4,56 @@
   if (location.origin !== 'https://gist.github.com' || /\/(?:raw|archive)(?:\/|$)/.test(location.pathname) || document.contentType !== 'text/html') return;
 
   const platform = globalThis.gistWorkspacePlatform;
+  const { preferences } = platform;
+
+  // Bind only UI strings. Gist content, filenames and typed text are never translated.
+  // Updating individual text nodes keeps editor undo stacks, selections and open dialogs intact.
+  const bindings = new WeakMap();
+  const translate = (zh, en) => preferences.locale === 'zh-CN' ? zh : en;
+  const t = (zh, en) => () => translate(zh, en);
+  const textOf = value => typeof value === 'function' ? value() : value;
+
+  function bind(node, key, value, write) {
+    const update = () => write(textOf(value));
+    if (typeof value === 'function') {
+      if (!bindings.has(node)) {
+        bindings.set(node, new Map());
+        node.dataset.localized = '';
+      }
+      bindings.get(node).set(key, update);
+    } else {
+      bindings.get(node)?.delete(key);
+    }
+    update();
+  }
+
+  function setText(node, value) {
+    const text = document.createTextNode('');
+    node.replaceChildren(text);
+    bind(node, 'text', value, next => { text.data = next; });
+  }
+
+  function attr(node, key, value) {
+    bind(node, key, value, next => node.setAttribute(key, next));
+  }
+
+  function uiError(message) {
+    return Object.assign(new Error(textOf(message)), { localized: message });
+  }
+
+  function errorMessage(error) {
+    if (error.localized) return error.localized;
+    if (error.name === 'TimeoutError') return t('请求超时，请重试。', 'The request timed out. Try again.');
+    if (error instanceof TypeError && /network|fetch|connection/i.test(error.message)) {
+      return t('无法连接 GitHub，请检查网络后重试。', 'Could not reach GitHub. Check your connection and try again.');
+    }
+    return t('GitHub 返回了无效的响应，请重试。', 'GitHub returned an invalid response. Try again.');
+  }
+
+  function commentCount(count) {
+    return t(count + ' 个评论', count + (count === 1 ? ' comment' : ' comments'));
+  }
+
   const login = document.querySelector('meta[name="user-login"]')?.content;
   const profilePath = '/' + login;
   const starredPath = profilePath + '/starred';
@@ -14,19 +64,19 @@
   const legacyOpenParam = 'gist-workspace';
   const discoverPath = '/discover';
   const librarySorts = {
-    'created-desc': ['最近创建', 'created', 'desc'],
-    'created-asc': ['最早创建', 'created', 'asc'],
-    'updated-desc': ['最近更新', 'updated', 'desc'],
-    'updated-asc': ['最早更新', 'updated', 'asc'],
+    'created-desc': [t('最近创建', 'Newest first'), 'created', 'desc'],
+    'created-asc': [t('最早创建', 'Oldest first'), 'created', 'asc'],
+    'updated-desc': [t('最近更新', 'Recently updated'), 'updated', 'desc'],
+    'updated-asc': [t('最早更新', 'Least recently updated'), 'updated', 'asc'],
   };
   const searchSorts = {
-    best: ['最佳匹配', '', ''],
-    'stars-desc': ['星标最多', 'stars', 'desc'],
-    'stars-asc': ['星标最少', 'stars', 'asc'],
-    'forks-desc': ['Fork 最多', 'forks', 'desc'],
-    'forks-asc': ['Fork 最少', 'forks', 'asc'],
-    'updated-desc': ['最近更新', 'updated', 'desc'],
-    'updated-asc': ['最早更新', 'updated', 'asc'],
+    best: [t('最佳匹配', 'Best match'), '', ''],
+    'stars-desc': [t('星标最多', 'Most stars'), 'stars', 'desc'],
+    'stars-asc': [t('星标最少', 'Fewest stars'), 'stars', 'asc'],
+    'forks-desc': [t('Fork 最多', 'Most forks'), 'forks', 'desc'],
+    'forks-asc': [t('Fork 最少', 'Fewest forks'), 'forks', 'asc'],
+    'updated-desc': [t('最近更新', 'Recently updated'), 'updated', 'desc'],
+    'updated-asc': [t('最早更新', 'Least recently updated'), 'updated', 'asc'],
   };
   const gistPath = /^\/([A-Za-z0-9-]+)\/([a-f0-9]{5,64})\/?$/i;
   const tagPattern = /^(?=.{1,24}$)(?=[^/]*[\p{L}\p{N}])[\p{L}\p{M}\p{N}+#.-]+(?:\/(?=[^/]*[\p{L}\p{N}])[\p{L}\p{M}\p{N}+#.-]+)?$/u;
@@ -77,14 +127,14 @@
   function readTags(value) {
     const tags = value.trim().split(tagSeparator).filter(tag => tag.trim()).map(cleanTag);
     if (tags.some(tag => !tagPattern.test(tag))) {
-      throw new Error('标签最多 24 个字符，可用文字、数字、- . + #，也可以写成「主题/子主题」。');
+      throw uiError(t('标签最多 24 个字符，可用文字、数字、- . + #，也可以写成「主题/子主题」。', 'Tags can contain up to 24 characters. Use letters, numbers, - . + # or a topic/subtopic pair.'));
     }
     return uniqueTags(tags);
   }
 
   function sameSite(path) {
     const url = new URL(path, location.origin);
-    if (url.origin !== location.origin) throw new Error('GitHub Gist 返回了意外的地址。');
+    if (url.origin !== location.origin) throw uiError(t('GitHub Gist 返回了意外的地址。', 'GitHub Gist returned an unexpected URL.'));
     return url;
   }
 
@@ -96,8 +146,8 @@
       signal: AbortSignal.timeout(25000),
       ...options,
     });
-    if (response.status === 401 || response.status === 403) throw new Error('GitHub 拒绝了请求，请检查 Gist 登录状态后重试。');
-    if (!response.ok) throw new Error('GitHub Gist 返回 HTTP ' + response.status + '。');
+    if (response.status === 401 || response.status === 403) throw uiError(t('GitHub 拒绝了请求，请检查 Gist 登录状态后重试。', 'GitHub denied the request. Check that you are signed in to Gist and try again.'));
+    if (!response.ok) throw uiError(t(`GitHub Gist 返回 HTTP ${response.status}。`, `GitHub Gist returned HTTP ${response.status}.`));
     const url = sameSite(response.url);
     const html = await response.text();
     options?.signal?.throwIfAborted();
@@ -147,7 +197,7 @@
     const { doc, url } = await requestPage(requestUrl, {
       signal: AbortSignal.any([signal, AbortSignal.timeout(25000)]),
     });
-    if (doc.querySelector('meta[name="user-login"]')?.content !== login) throw new Error('GitHub 登录已变更，请重新打开工作台。');
+    if (doc.querySelector('meta[name="user-login"]')?.content !== login) throw uiError(t('GitHub 登录已变更，请重新打开工作台。', 'Your GitHub account changed. Reopen the workspace.'));
     const rows = [...doc.querySelectorAll('.gist-snippet')];
     const page = Number(url.searchParams.get('page')) || 1;
     const next = [...doc.querySelectorAll('a[rel="next"], .pagination a, .paginate-container a, a[href*="page="], a[href*="since="]')]
@@ -218,14 +268,14 @@
 
   async function getNativeForm(path = '') {
     const { doc } = await requestPage(path ? path + '/edit' : '/');
-    if (doc.querySelector('meta[name="user-login"]')?.content !== login) throw new Error('请先登录 GitHub Gist。');
+    if (doc.querySelector('meta[name="user-login"]')?.content !== login) throw uiError(t('请先登录 GitHub Gist。', 'Sign in to GitHub Gist first.'));
     const input = doc.querySelector('[name="' + descriptionField + '"]');
     const form = input?.form;
     if (!form || form.method.toLowerCase() !== 'post' ||
         sameSite(form.getAttribute('action')).pathname !== (path || '/') ||
         !form.querySelector('[name="authenticity_token"]') ||
         !form.querySelector('textarea.js-blob-contents')) {
-      throw new Error('GitHub 的编辑表单不可用，请打开原始 Gist 查看。');
+      throw uiError(t('GitHub 的编辑表单不可用，请打开原始 Gist 查看。', 'The GitHub edit form is unavailable. Open the original Gist to check it.'));
     }
     return { form, description: input.value, maxDescription: input.maxLength, files: readNativeFiles(form) };
   }
@@ -246,10 +296,10 @@
   async function saveGist(draft, description, files) {
     const native = await getNativeForm(draft.path);
     if (draft.path && fingerprint(native) !== draft.original) {
-      throw new Error('这条 Gist 在别处更新过。请复制你的改动，取消编辑后重新打开它。');
+      throw uiError(t('这条 Gist 在别处更新过。请复制你的改动，取消编辑后重新打开它。', 'Someone updated this Gist. Copy your changes, cancel editing and reopen it.'));
     }
     if (native.maxDescription > 0 && description.length > native.maxDescription) {
-      throw new Error('标题和标签合计最多 ' + native.maxDescription + ' 个字符。');
+      throw uiError(t(`标题和标签合计最多 ${native.maxDescription} 个字符。`, `Title and tags cannot exceed ${native.maxDescription} characters in total.`));
     }
     const body = new URLSearchParams();
     for (const [key, value] of new FormData(native.form)) {
@@ -269,7 +319,7 @@
       result = await requestPage(draft.path || '/', { method: 'POST', body });
     } catch (error) {
       if (error.name === 'TimeoutError' || error instanceof TypeError) {
-        throw new Error('未收到 GitHub 的保存结果。请先到原生 Gist 页面确认，再决定是否重试。');
+        throw uiError(t('未收到 GitHub 的保存结果。请先到原生 Gist 页面确认，再决定是否重试。', 'GitHub did not confirm the save. Check the original Gist before trying again.'));
       }
       throw error;
     }
@@ -279,7 +329,7 @@
         (draft.path && savedPath !== draft.path) ||
         ![...result.doc.querySelectorAll('a[href]')].some(a => a.getAttribute('href') === savedPath + '/edit')) {
       const message = result.doc.querySelector('.flash-error, .flash-warn, .errors, [role="alert"].flash')?.textContent.trim();
-      throw new Error(message || 'GitHub 未返回保存后的 Gist，请检查标题和文件名。');
+      throw uiError(message || t('GitHub 未返回保存后的 Gist，请检查标题和文件名。', 'GitHub did not return the saved Gist. Check the title and filenames.'));
     }
     return savedPath;
   }
@@ -307,34 +357,54 @@
   };
 
   const styles = `
-:host{all:initial;--bg:#101110;--surface:#181a18;--raised:#20221f;--hover:#292d26;--code:#1b1d1b;--input:#131512;--line:#343831;--edge:#454b40;--ink:#eff1eb;--muted:#aeb4a8;--subtle:#969e91;--lime:#e4ff56;--lime-hover:#efff94;--on-accent:#1a210b;--accent-bg:#2b341b;--accent-line:#637538;--danger:#ffb8aa;--warning:#e6c588;--radius:12px;--control-radius:8px;--control-height:36px;--nav-height:60px;--gap:8px;--mono:ui-monospace,"SFMono-Regular",Menlo,Consolas,monospace;--sans:system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif}
+:host{
+  all:initial;color-scheme:dark;
+  --bg:#101110;--surface:#181a18;--raised:#20221f;--hover:#292d26;--code:#151715;--input:#131512;
+  --line:#343831;--edge:#454b40;--ink:#eff1eb;--muted:#aeb4a8;--subtle:#969e91;
+  --lime:#e4ff56;--lime-hover:#efff94;--on-accent:#171b0c;--accent:#e4ff56;--accent-bg:#2b341b;--accent-line:#708845;
+  --selection:#48592c;--danger:#ffb8aa;--danger-bg:#2d201d;--danger-line:#744c44;--warning:#e6c588;
+  --shadow:0 8px 22px #0004;--elevated:0 16px 40px #0008,0 2px 6px #0004;--scrim:#080907a8;
+  --syntax-comment:#a4b296;--syntax-keyword:#89bafa;--syntax-string:#e6ae96;--syntax-number:#b5d7a8;
+  --syntax-function:#e1d89f;--syntax-type:#8bd6c2;--syntax-property:#abd7f2;--syntax-operator:#c7b5ef;--syntax-punctuation:#aab3a3;
+  --radius:14px;--control-radius:8px;--control-height:36px;--nav-height:62px;--gap:8px;
+  --mono:ui-monospace,"SFMono-Regular",Menlo,Consolas,monospace;--sans:system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;
+}
+:host([data-theme="light"]){
+  color-scheme:light;--bg:#f5f6f2;--surface:#fff;--raised:#eef1e8;--hover:#e6ebdd;--code:#f8f9f6;--input:#fff;
+  --line:#d8ddd0;--edge:#c5ccb9;--ink:#181c14;--muted:#57604f;--subtle:#626b59;
+  --lime:#dff943;--lime-hover:#d0ec31;--accent:#3f5610;--accent-bg:#eaf3d1;--accent-line:#9ab356;
+  --selection:#d2e6a1;--danger:#9b301d;--danger-bg:#fff3ef;--danger-line:#eac1b6;--warning:#80500c;
+  --shadow:0 6px 18px #2333150a,0 1px 3px #23331506;--elevated:0 14px 38px #2438111c,0 2px 6px #2438110a;--scrim:#18200f59;
+  --syntax-comment:#58674f;--syntax-keyword:#1d4eac;--syntax-string:#963b17;--syntax-number:#35611b;
+  --syntax-function:#794a06;--syntax-type:#006659;--syntax-property:#16567b;--syntax-operator:#6d3698;--syntax-punctuation:#536046;
+}
 *,*::before,*::after{box-sizing:border-box}
 button,input,textarea,select{font:inherit}
 button,summary{cursor:pointer}
 button:disabled{cursor:default;opacity:.52}
 button,a,input,textarea,select,summary{-webkit-tap-highlight-color:transparent}
 [hidden]{display:none!important}
-:focus-visible{outline:2px solid var(--lime);outline-offset:2px}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 a{color:inherit;text-decoration:none}
 h1,h2,p{margin:0}
 h1{font-size:clamp(22px,2.4vw,30px);font-weight:680;line-height:1.25;overflow-wrap:anywhere}
 h2{font-size:16px;line-height:1.35;font-weight:650}
-::selection{color:var(--ink);background:#596a3a}
-dialog{margin:0;inset:0;width:100%;height:100%;height:100dvh;max-width:none;max-height:none;border:0;padding:0;overflow:auto;overscroll-behavior:contain;background:var(--bg);color:var(--ink);color-scheme:dark;scrollbar-color:var(--edge) var(--bg);font:14px/1.55 var(--sans);scroll-padding-top:calc(var(--nav-height) + 32px);scroll-padding-bottom:20px}
+::selection{color:var(--ink);background:var(--selection)}
+dialog{margin:0;inset:0;width:100%;height:100%;height:100dvh;max-width:none;max-height:none;border:0;padding:0;overflow:auto;overscroll-behavior:contain;background:var(--bg);color:var(--ink);color-scheme:inherit;scrollbar-color:var(--edge) var(--bg);font:14px/1.55 var(--sans);scroll-padding-top:calc(var(--nav-height) + 32px);scroll-padding-bottom:20px}
 dialog::backdrop{background:var(--bg)}
 .shell{width:min(1160px,calc(100% - 48px));margin-inline:auto}
 .content{padding-block:24px 54px}
-.top-wrap{position:sticky;top:0;z-index:5;padding-block:18px 10px;background:linear-gradient(var(--bg) 74%,transparent)}
-.top{width:min(1200px,calc(100% - 32px));min-height:var(--nav-height);display:flex;align-items:center;gap:24px;padding-inline:18px 12px;border:1px solid var(--line);border-radius:999px;background:var(--surface);box-shadow:0 6px 18px #0004}
+.top-wrap{position:sticky;top:0;z-index:5;padding-block:18px 10px;background:linear-gradient(var(--bg) 54%,color-mix(in srgb,var(--bg) 88%,transparent) 78%,transparent)}
+.top{width:min(1200px,calc(100% - 32px));min-height:var(--nav-height);display:flex;align-items:center;gap:28px;padding-inline:18px 14px;border:1px solid var(--line);border-radius:999px;background:var(--surface);box-shadow:var(--shadow)}
 .identity,.actions,.inline,.account-link{display:flex;align-items:center;gap:var(--gap);min-width:0}
 .actions{flex-wrap:wrap}
 .identity{flex:none;color:var(--ink);padding:0;border:0;border-radius:var(--control-radius);background:transparent;gap:9px}
-button.identity:hover,.account-link:hover{color:var(--lime)}
+button.identity:hover,.account-link:hover{color:var(--accent)}
 .brand{white-space:nowrap;font-size:15px;font-weight:680}
 .nav{display:flex;gap:3px;align-items:center;min-width:0;overflow:auto;scrollbar-width:none;padding:4px}
 .nav-item{min-height:var(--control-height);border:1px solid transparent;border-radius:999px;padding:5px 12px;background:transparent;color:var(--muted);white-space:nowrap;font-size:13px;font-weight:620}
 .nav-item:hover{color:var(--ink);background:var(--hover)}
-.nav-item.active{color:var(--lime);border-color:var(--accent-line);background:var(--accent-bg)}
+.nav-item.active{color:var(--on-accent);border-color:var(--lime);background:var(--lime)}
 .top .actions{margin-left:auto;flex:none;flex-wrap:nowrap}
 .avatar{display:block;width:30px;height:30px;border:1px solid var(--edge);border-radius:50%;object-fit:cover;flex:none;background:var(--raised)}
 .account-link{border-radius:var(--control-radius);color:var(--muted);font-size:13px}
@@ -348,8 +418,8 @@ button.identity:hover,.account-link:hover{color:var(--lime)}
 .btn.ghost:hover:not(:disabled){--button-edge:transparent;color:var(--ink)}
 .btn.icon{width:var(--control-height);padding:0}
 .btn.refresh-button{position:relative;flex:none}
-.btn.refresh-button:focus-visible,.btn.refresh-button:hover:not([aria-disabled="true"]){--button-edge:var(--accent-line);--button-fill:var(--accent-bg);color:var(--lime)}
-.btn.icon.refresh-button[aria-busy="true"]{color:var(--lime);cursor:progress}
+.btn.refresh-button:focus-visible,.btn.refresh-button:hover:not([aria-disabled="true"]){--button-edge:var(--accent-line);--button-fill:var(--accent-bg);color:var(--accent)}
+.btn.icon.refresh-button[aria-busy="true"]{color:var(--accent);cursor:progress}
 .refresh-button .ui-icon{width:20px;height:20px;stroke-width:2}
 .refresh-button::after{content:attr(aria-label);position:absolute;z-index:3;top:calc(100% + 5px);left:50%;transform:translateX(-50%);padding:4px 8px;border:1px solid var(--edge);border-radius:6px;background:var(--input);color:var(--ink);font:500 12px/1.4 var(--sans);white-space:nowrap;pointer-events:none;visibility:hidden}
 .refresh-button:focus-visible::after{visibility:visible}
@@ -357,11 +427,11 @@ button.identity:hover,.account-link:hover{color:var(--lime)}
 @media(prefers-reduced-motion:no-preference){.refresh-button[aria-busy="true"] .ui-icon{animation:refresh-spin 1s linear infinite}}
 @keyframes refresh-spin{to{transform:rotate(1turn)}}
 .btn.danger{color:var(--danger)}
-.btn[aria-pressed="true"],.btn[aria-pressed="true"]:hover:not(:disabled),.pager [aria-current="page"]{--button-edge:var(--accent-line);--button-fill:var(--accent-bg);color:var(--lime)}
+.btn[aria-pressed="true"],.btn[aria-pressed="true"]:hover:not(:disabled),.pager [aria-current="page"]{--button-edge:var(--accent-line);--button-fill:var(--accent-bg);color:var(--accent)}
 input:not([type=checkbox],[type=radio]),select,textarea:not(.editor-input){min-width:0;color:var(--ink);border:1px solid var(--edge);border-radius:var(--control-radius);background:var(--input)}
 input:not([type=checkbox],[type=radio]),select{min-height:var(--control-height);padding:5px 10px}
 input::placeholder,textarea::placeholder{color:var(--subtle);opacity:1}
-input[type=checkbox],input[type=radio]{accent-color:var(--lime)}
+input[type=checkbox],input[type=radio]{accent-color:var(--accent)}
 .workspace-mark{display:block;width:32px;height:32px;object-fit:contain;pointer-events:none;flex:none}
 @media(min-width:1321px){dialog:not(:has(.gw-launcher[hidden],.gw-launcher[data-orbs-hidden])) .workspace-close{display:none}}
 /* Dropdowns */
@@ -373,21 +443,21 @@ input.dropdown-trigger{border-color:var(--dropdown-edge);background:var(--input)
 .dropdown-trigger>.ui-icon{color:var(--muted)}
 .dropdown-trigger:is(:focus-visible,[aria-expanded="true"]),details[open]>.dropdown-trigger{--dropdown-edge:var(--accent-line);box-shadow:0 0 0 2px var(--accent-bg)}
 .dropdown-trigger:focus-visible{outline-offset:1px}
-.dropdown-panel{position:absolute;z-index:4;top:calc(100% + 6px);padding:4px;border:1px solid var(--edge);border-radius:var(--radius);background:var(--raised);box-shadow:0 12px 28px #0008}
+.dropdown-panel{position:absolute;z-index:4;top:calc(100% + 6px);padding:4px;border:1px solid var(--edge);border-radius:var(--radius);background:var(--raised);box-shadow:var(--elevated)}
 .dropdown-list{max-height:min(288px,44dvh);overflow:auto;overscroll-behavior:contain;scrollbar-width:thin}
 .dropdown-option,.card-menu-actions .btn{display:flex;align-items:center;justify-content:flex-start;gap:8px;width:100%;min-height:34px;padding:6px 10px;border:0;border-radius:5px;background:transparent;color:var(--ink);font-size:13px;font-weight:400;line-height:1.55;text-align:left;white-space:normal;overflow-wrap:anywhere}
 .dropdown-option{cursor:pointer}
 .dropdown-option:is(:hover,:focus-within,[data-active]):not(:disabled),.card-menu-actions .btn:is(:hover,:focus-visible):not(:disabled){background:var(--accent-bg)}
-.dropdown-option:is([aria-selected="true"],[aria-checked="true"],[aria-pressed="true"],:has(:checked)){background:var(--accent-bg);color:var(--lime);font-weight:650}
+.dropdown-option:is([aria-selected="true"],[aria-checked="true"],[aria-pressed="true"],:has(:checked)){background:var(--accent-bg);color:var(--accent);font-weight:650}
 .dropdown-option:focus-visible,.card-menu-actions .btn:focus-visible{outline-offset:-2px}
-.dropdown-option:has(:focus-visible){outline:2px solid var(--lime);outline-offset:-2px}
+.dropdown-option:has(:focus-visible){outline:2px solid var(--accent);outline-offset:-2px}
 /* Library */
 .page-heading{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:16px}
 .heading-meta,.hint{color:var(--muted);font-size:12px;overflow-wrap:anywhere}
 .page-heading .heading-meta{margin-top:6px}
 .library-search-row{display:flex;gap:var(--gap);margin-bottom:16px}
 .search{flex:1;min-width:0;display:flex;align-items:center;gap:6px;padding:3px 7px 3px 12px;border:1px solid var(--edge);border-radius:var(--control-radius);background:var(--input);color:var(--muted)}
-.search:focus-within,.tag-entry:focus-within{outline:2px solid var(--lime);outline-offset:1px}
+.search:focus-within,.tag-entry:focus-within{outline:2px solid var(--accent);outline-offset:1px}
 .search input:not([type=checkbox],[type=radio]){flex:1;width:100%;min-height:36px;border:0;background:transparent;outline:0;padding-inline:3px}
 .search input::-webkit-search-cancel-button{display:none}
 .search-clear.btn{--control-height:30px}
@@ -401,7 +471,7 @@ input.dropdown-trigger{border-color:var(--dropdown-edge);background:var(--input)
 .library-tag-picker .library-tag-search{width:100%;padding-inline-start:28px}
 .library-tag-icon{position:absolute;top:50%;inset-inline-start:8px;transform:translateY(-50%);color:var(--muted);pointer-events:none}
 .library-tag-picker .dropdown-panel{inset-inline:0}
-.reset-filters{color:var(--lime)!important}
+.reset-filters{color:var(--accent)!important}
 .language-layout{display:grid;grid-template-columns:222px minmax(0,1fr);gap:16px;align-items:start}
 .language-panel{min-width:0;padding:12px;border:1px solid var(--line);border-radius:var(--radius);background:var(--surface)}
 .language-panel h2{padding:2px 4px 10px;font-size:14px}
@@ -410,7 +480,7 @@ input.dropdown-trigger{border-color:var(--dropdown-edge);background:var(--input)
 .disclosure{list-style:none}
 .disclosure::-webkit-details-marker{display:none}
 .disclosure::marker{content:""}
-.facet-menu.is-filtered>.dropdown-trigger{color:var(--lime)}
+.facet-menu.is-filtered>.dropdown-trigger{color:var(--accent)}
 .facet-popover{left:0;width:min(235px,75vw)}
 .facet-search{width:100%;margin-bottom:6px}
 .language-panel .facet-options{max-height:min(480px,55dvh)}
@@ -429,13 +499,13 @@ input.dropdown-trigger{border-color:var(--dropdown-edge);background:var(--input)
 .flex-text{min-width:0;flex:1}
 .card-title,.card-file{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .card-title{max-width:100%;padding:0;border:0;border-radius:3px;background:transparent;text-align:left;color:var(--ink);font-weight:680}
-.card-title:hover{color:var(--lime)}
+.card-title:hover{color:var(--accent)}
 .card-meta{display:flex;align-items:center;gap:6px;min-width:0}
 .card-meta time{margin-left:auto;flex:none}
 .card-file,.card-meta time{color:var(--muted);font:11px/1.6 var(--mono)}
 .card-menu{flex:none}
 .card-menu-actions .btn.danger{color:var(--danger)}
-.card-menu-actions .btn.danger:is(:hover,:focus-visible){background:#37231e}
+.card-menu-actions .btn.danger:is(:hover,:focus-visible){background:var(--danger-bg)}
 .card-menu-actions>div:empty{display:none}
 .card-menu-actions{right:0;width:max-content;max-width:min(250px,76vw)}
 .card-preview{display:block;min-width:0;padding:0;border:1px solid var(--line);border-radius:var(--control-radius);background:var(--code);text-align:left}
@@ -453,14 +523,14 @@ input.dropdown-trigger{border-color:var(--dropdown-edge);background:var(--input)
 .pill.language{color:#b2d5ee;background:#202c36;border-color:#3b5363}
 .pill.secret{color:var(--warning);background:#2e271b;border-color:#695335}
 .tag-chip{--tag-bg:#242c21;--tag-line:#404e38;color:#c0d0b1;background:var(--tag-bg);border-color:var(--tag-line)}
-button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg);border-color:var(--accent-line);color:var(--lime)}
+button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg);border-color:var(--accent-line);color:var(--accent)}
 .empty,.pending,.notice{padding:16px;border:1px solid var(--line);border-radius:var(--radius);background:var(--surface);color:var(--muted);overflow-wrap:anywhere}
 .empty{text-align:center;padding:26px 16px}
 .empty .actions{justify-content:center;margin-top:12px}
-.notice{border-color:#744c44;background:#2d201d;color:var(--danger);white-space:pre-wrap}
+.notice{border-color:var(--danger-line);background:var(--danger-bg);color:var(--danger);white-space:pre-wrap}
 .notice:not(:last-child){margin-bottom:12px}
 .pending:not(:last-child){margin-bottom:12px}
-.pending::before{content:"";display:inline-block;vertical-align:-2px;width:13px;height:13px;margin-right:8px;border:2px solid var(--edge);border-top-color:var(--lime);border-radius:50%;animation:spin .7s linear infinite}
+.pending::before{content:"";display:inline-block;vertical-align:-2px;width:13px;height:13px;margin-right:8px;border:2px solid var(--edge);border-top-color:var(--accent);border-radius:50%;animation:spin .7s linear infinite}
 @keyframes spin{to{transform:rotate(360deg)}}
 .pager{display:flex;align-items:center;justify-content:center;flex-wrap:wrap;gap:6px;margin-top:16px;color:var(--muted)}
 .pager .btn{min-width:var(--control-height);padding-inline:8px}
@@ -478,7 +548,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
 .window-dots i:nth-child(3){background:#70c763}
 .editor-title .rename-title{display:inline-flex;align-items:center;gap:8px;max-width:100%;padding:0;border:0;border-radius:4px;background:transparent;color:inherit;text-align:left;overflow-wrap:anywhere}
 .rename-title .ui-icon{color:var(--muted)}
-.rename-title:hover,.rename-title:hover .ui-icon{color:var(--lime)}
+.rename-title:hover,.rename-title:hover .ui-icon{color:var(--accent)}
 .editor-head{display:flex;align-items:center;gap:8px;padding:7px 9px;border-block:1px solid var(--line);background:var(--raised)}
 .tabs{display:flex;align-items:center;gap:4px;min-width:0;flex:1;overflow:auto;scrollbar-width:thin;padding:3px}
 .tab,.draft-tab{max-width:240px;background:transparent;color:var(--muted);flex:none}
@@ -487,7 +557,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
 .tab-stem,.tab-suffix{overflow:hidden;text-overflow:ellipsis}
 .tab-suffix{flex:none;max-width:100%}
 .draft-tab{display:flex;align-items:center;border:1px solid transparent;border-radius:var(--control-radius);background:var(--surface)}
-.draft-tab.active{border-color:var(--accent-line);background:var(--accent-bg);color:var(--lime)}
+.draft-tab.active{border-color:var(--accent-line);background:var(--accent-bg);color:var(--accent)}
 .draft-tab input{flex:0 1 auto;width:auto;min-width:min(180px,42vw);field-sizing:content}
 .draft-tab .tab{min-width:0;min-height:calc(var(--control-height) - 2px);border:0;background:transparent;color:inherit}
 .draft-tab .draft-tab-remove{--control-height:32px;flex:none}
@@ -511,17 +581,17 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
 .source.detail-source .text{padding-right:12px}
 .editor.word-wrap .detail-source .line{min-width:0}
 .editor.word-wrap .detail-source .text{white-space:pre-wrap;overflow-wrap:anywhere}
-.source .token-comment,.source .token-prolog,.source .token-doctype{color:#a4b296}
-.source .token-keyword,.source .token-important,.source .token-atrule,.source .token-tag,.source .token-code-language{color:#89bafa}
-.source .token-string,.source .token-char,.source .token-attr-value,.source .token-regex,.source .token-url,.source .token-header-value{color:#e6ae96}
-.source .token-number,.source .token-boolean,.source .token-inserted{color:#b5d7a8}
-.source .token-function,.source .token-annotation,.source .token-interpolation-punctuation{color:#e1d89f}
-.source .token-class-name,.source .token-builtin,.source .token-namespace{color:#8bd6c2}
-.source .token-attr-name,.source .token-key,.source .token-property,.source .token-variable{color:#abd7f2}
-.source .token-operator,.source .token-selector,.source .token-directive{color:#c7b5ef}
-.source .token-punctuation{color:#aab3a3}
-.source .token-constant,.source .token-symbol,.source .token-entity{color:#b5d7a8}
-.source .token-title{color:#e1d89f;font-weight:700}
+.source .token-comment,.source .token-prolog,.source .token-doctype{color:var(--syntax-comment)}
+.source .token-keyword,.source .token-important,.source .token-atrule,.source .token-tag,.source .token-code-language{color:var(--syntax-keyword)}
+.source .token-string,.source .token-char,.source .token-attr-value,.source .token-regex,.source .token-url,.source .token-header-value{color:var(--syntax-string)}
+.source .token-number,.source .token-boolean,.source .token-inserted{color:var(--syntax-number)}
+.source .token-function,.source .token-annotation,.source .token-interpolation-punctuation{color:var(--syntax-function)}
+.source .token-class-name,.source .token-builtin,.source .token-namespace{color:var(--syntax-type)}
+.source .token-attr-name,.source .token-key,.source .token-property,.source .token-variable{color:var(--syntax-property)}
+.source .token-operator,.source .token-selector,.source .token-directive{color:var(--syntax-operator)}
+.source .token-punctuation{color:var(--syntax-punctuation)}
+.source .token-constant,.source .token-symbol,.source .token-entity{color:var(--syntax-number)}
+.source .token-title{color:var(--syntax-function);font-weight:700}
 .source .token-bold{font-weight:700}
 .source .token-italic{font-style:italic}
 .source .token-deleted{color:var(--danger)}
@@ -547,7 +617,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
 .rendered-md > :last-child{margin-bottom:0}
 .rendered-md h1,.rendered-md h2,.rendered-md h3{margin:14px 0 6px}
 .rendered-md p{margin:0 0 10px}
-.rendered-md a{color:#abd7f2;text-decoration:underline;text-underline-offset:2px}
+.rendered-md a{color:var(--syntax-property);text-decoration:underline;text-underline-offset:2px}
 .rendered-md pre,.rendered-md :not(pre)>code{padding:2px 4px;background:var(--input);border-radius:4px;font-family:var(--mono)}
 .rendered-md pre{white-space:pre;overflow-x:auto;overflow-wrap:normal;padding:10px}
 .editor.word-wrap .rendered-md pre{white-space:pre-wrap;overflow-wrap:anywhere}
@@ -592,12 +662,12 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
 .visibility-option input{position:absolute;inset:0;width:100%;height:100%;margin:0;opacity:0;cursor:inherit}
 .visibility-segment{display:grid;place-items:center;min-height:32px;padding:3px 10px;border:1px solid transparent;border-radius:6px;color:var(--muted);white-space:nowrap}
 .visibility-option:hover .visibility-segment{color:var(--ink)}
-.visibility-option input:checked+.visibility-segment{border-color:var(--accent-line);background:var(--accent-bg);color:var(--lime)}
-.visibility-option input:focus-visible+.visibility-segment{outline:2px solid var(--lime);outline-offset:-2px}
+.visibility-option input:checked+.visibility-segment{border-color:var(--accent-line);background:var(--accent-bg);color:var(--accent)}
+.visibility-option input:focus-visible+.visibility-segment{outline:2px solid var(--accent);outline-offset:-2px}
 .visibility-option input:disabled+.visibility-segment{opacity:.52}
 /* Share dialog and feedback. */
-:is(.share-dialog,.confirm-dialog){margin:auto;width:min(510px,calc(100% - 24px));height:max-content;max-height:90dvh;padding:16px;border:1px solid var(--edge);border-radius:var(--radius);background:var(--surface);box-shadow:0 18px 60px #0009}
-:is(.share-dialog,.confirm-dialog)::backdrop{background:#000a}
+:is(.share-dialog,.confirm-dialog){margin:auto;width:min(510px,calc(100% - 24px));height:max-content;max-height:90dvh;padding:16px;border:1px solid var(--edge);border-radius:var(--radius);background:var(--surface);box-shadow:var(--elevated)}
+:is(.share-dialog,.confirm-dialog)::backdrop{background:var(--scrim)}
 .confirm-dialog{width:min(440px,calc(100% - 24px));padding:20px}
 .confirm-dialog h2{margin:0;font-size:18px}
 .confirm-dialog p{margin:10px 0;overflow-wrap:anywhere}
@@ -611,7 +681,64 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
 .share-value .btn{flex:none}
 .share-status{min-height:1.55em;color:var(--muted);font-size:12px}
 .share-dialog>.notice{padding:8px 10px;font-size:12px}
-.toast{position:fixed;bottom:max(16px,env(safe-area-inset-bottom));right:16px;z-index:6;max-width:calc(100% - 32px);padding:9px 13px;border:1px solid var(--accent-line);border-radius:var(--control-radius);background:var(--accent-bg);color:var(--ink);box-shadow:0 8px 22px #0008;overflow-wrap:anywhere}
+.toast{position:fixed;bottom:max(16px,env(safe-area-inset-bottom));right:16px;z-index:6;max-width:calc(100% - 32px);padding:9px 13px;border:1px solid var(--accent-line);border-radius:var(--control-radius);background:var(--accent-bg);color:var(--ink);box-shadow:var(--elevated);overflow-wrap:anywhere}
+.preferences-menu{position:relative}
+.compact-profile{display:none}
+.preferences-menu[open]>summary{color:var(--accent);--button-fill:var(--accent-bg)}
+.preferences-menu>.gw-panel{z-index:4;left:auto;right:0;top:calc(100% + 6px);--gw-panel-width:calc(100vw - 66px);--gw-panel-height:calc(100dvh - 94px)}
+.preferences-menu summary .ui-icon{width:19px;height:19px}
+.avatar-initial{display:grid;place-items:center;font-weight:650;font-size:13px;color:var(--accent);background:var(--accent-bg);border-color:var(--accent-line)}
+:host([data-theme="light"]) .pill.language{color:#225675;background:#edf5fa;border-color:#c7deeb}
+:host([data-theme="light"]) .pill.secret{background:#fcf3e3;border-color:#ebd2ad}
+:host([data-theme="light"]) .tag-chip{--tag-bg:#f0f4e9;--tag-line:#d2dfc6;color:#415334}
+.tag-chip.chip-toggle{justify-content:center;font-weight:700;font-variant-numeric:tabular-nums}
+.card-meta{margin-top:2px}
+.card-preview{box-shadow:inset 0 1px 2px #10160a05}
+.card-header .dropdown-trigger:not(:hover){--dropdown-edge:transparent;--button-fill:transparent;color:var(--muted)}
+.card-stat:hover .ui-icon,.share-chip:hover .ui-icon{color:var(--accent)}
+.editor-tools,.draft-tools{padding-left:6px}
+.tab[aria-pressed="true"]{font-weight:650}
+.rendered-md th{background:var(--raised);text-align:left}
+.rendered-md tbody tr:nth-child(even){background:var(--input)}
+.rendered-md blockquote{margin-block:14px;padding-block:6px;border-color:var(--accent-line)}
+.rendered-md blockquote p:last-child{margin:0}
+.rendered-md pre{border:1px solid var(--line);border-radius:var(--control-radius);font-size:.93em}
+.rendered-md :not(pre)>code{background:var(--raised);color:var(--syntax-string)}
+.rendered-md h1,.rendered-md h2{padding-bottom:.32em;border-bottom:1px solid var(--line);letter-spacing:-.015em}
+.comment .rendered-md{padding:12px 2px 4px}
+.comment-controls .hint{flex:1 1 130px;min-width:0;overflow-wrap:anywhere}
+.comment-form textarea:focus-visible{outline-offset:-2px}
+.comment-form textarea{background:var(--code)}
+:focus-visible:is(.btn,.nav-item,.tag-chip,.tab,.account-link){outline-offset:-2px}
+@media(min-width:551px){
+  .top .actions{gap:5px}
+  .top .account-link{margin-right:5px}
+  .account-link{padding:2px 4px}
+  .nav{gap:5px}
+  .card{padding:14px;gap:12px}
+  .card-header{gap:11px}
+  .card-actions{gap:4px;margin-inline:-2px;padding-top:9px}
+  .card-stat,.share-chip{min-height:30px}
+  .preview{padding-block:10px;height:156px}
+  .preview .line{font-size:12px}
+  .empty{padding-block:38px;border-style:dashed}
+  .pending{padding:12px 16px;background:var(--raised)}
+  .editor,.card:hover,.card:focus-within{box-shadow:var(--shadow)}
+  .editor-head{padding:6px 10px}
+  .editor-tools,.draft-tools{border-left:1px solid var(--edge)}
+  .tabs{gap:6px}
+  .action-rail{padding:8px;gap:8px;border:1px solid var(--line);border-radius:var(--radius);background:var(--surface)}
+  .comment-form{gap:4px;padding:6px;border:1px solid var(--line);border-radius:var(--radius);background:var(--raised)}
+  .comment-controls{padding:2px 3px 0}
+  .comment .inline{gap:10px}
+  :is(.share-dialog,.confirm-dialog){padding:22px;border-radius:18px}
+}
+@media(prefers-reduced-motion:no-preference){
+  .btn,.nav-item,.tag-chip,.card,.card-preview,.dropdown-option{transition:background-color 130ms,border-color 130ms,color 130ms,box-shadow 160ms}
+  .dropdown-panel,.share-dialog[open],.confirm-dialog[open],.toast:not([hidden]){animation:appear 135ms ease-out}
+}
+@keyframes appear{from{opacity:0;transform:translateY(3px)}}
+@media(max-width:940px){.account-name{display:none}}
 @media(max-width:1000px){.grid{grid-template-columns:repeat(2,minmax(0,1fr))}.top{gap:12px}.language-layout{grid-template-columns:185px minmax(0,1fr);gap:12px}}
 @media(max-width:760px){:host{--nav-height:52px}.shell{width:calc(100% - 28px)}.top-wrap{padding-block:10px 7px}.top{width:calc(100% - 16px);gap:6px;padding-inline:8px}.nav-item{padding-inline:9px}.account-name,.brand{display:none}.content{padding-top:14px}.language-results .grid{grid-template-columns:minmax(0,1fr)}.editor-head{flex-wrap:wrap}.editor-head .tabs{flex-basis:100%}.editor-tools,.draft-tools{margin-left:auto}}
 @media(max-width:550px){
@@ -657,6 +784,21 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
   .top:has(.nav:not(:empty)) .identity{display:none}
   .top .avatar,.top .workspace-mark{width:21px;height:21px}
   .top .actions,.nav{gap:0}
+  .preferences-menu summary{height:44px}
+  .top .avatar-initial{font-size:11px}
+  .library-filter-menu .library-filter-trigger-label{font-size:11px}
+  .library-filter-menu summary{gap:2px}
+  .library-filter-menu summary>span{white-space:normal;line-height:1.1;overflow-wrap:anywhere}
+  .nav-item{overflow:hidden;text-overflow:ellipsis}
+  .editor-tools,.draft-tools{padding-left:0;max-width:100%}
+  .card .chip-toggle{min-width:44px}
+  .library-controls .dropdown-trigger>span{min-width:0;overflow:hidden;text-overflow:ellipsis}
+  .library-controls .dropdown-trigger .ui-icon{flex:none}
+  .language-panel-toggle>span{overflow:hidden;text-overflow:ellipsis}
+  .library-tag-picker .library-tag-search{padding-right:2px}
+  .comment-heading{flex-wrap:wrap}
+  .comment-form{min-width:0;grid-template-columns:minmax(0,1fr)}
+  .comment-controls>.primary{flex-shrink:0}
   .nav{flex:1;display:grid;grid-template-columns:repeat(4,minmax(max-content,1fr));padding:0 2px}
   .nav-item{
     position:relative;isolation:isolate;min-width:var(--control-height);padding:0 5px;
@@ -665,7 +807,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
   .nav-item.active,.nav-item:hover{background:none}
   .nav-item.active::before{
     content:"";position:absolute;z-index:-1;inset:7px 0;
-    border:1px solid var(--accent-line);border-radius:inherit;background:var(--accent-bg);
+    border:1px solid var(--lime);border-radius:inherit;background:var(--lime);
   }
   .nav-item:focus-visible{outline-offset:-2px}
   .btn:not(.icon){padding-inline:7px}
@@ -707,7 +849,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
   }
   .library-heading .refresh-button{margin-inline-start:auto}
   .library-filter-toggle{display:inline-flex}
-  .library-filter-toggle.is-filtered{color:var(--lime)}
+  .library-filter-toggle.is-filtered{color:var(--accent)}
   .library-filter-toggle[aria-expanded="true"] .ui-icon,
   .language-panel-toggle[aria-expanded="true"] .ui-icon{transform:rotate(180deg)}
   .library-controls{
@@ -725,11 +867,11 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
   .library-controls .language-panel{padding:0;border:0;background:none;position:relative}
   .language-panel h2,.language-panel-toggle[aria-expanded="false"]+.facet-panel-body{display:none}
   .language-panel-toggle{display:flex;width:100%;justify-content:space-between}
-  .language-panel.is-filtered>.language-panel-toggle{color:var(--lime)}
+  .language-panel.is-filtered>.language-panel-toggle{color:var(--accent)}
   .language-panel .facet-panel-body{
     position:absolute;z-index:4;inset-inline-start:0;top:calc(100% + 6px);
     width:min(235px,72vw);padding:4px;border:1px solid var(--edge);
-    border-radius:var(--radius);background:var(--raised);box-shadow:0 12px 28px #0008;
+    border-radius:var(--radius);background:var(--raised);box-shadow:var(--elevated);
   }
   .language-panel .facet-options{max-height:min(230px,38dvh)}
   .grid,.language-layout,.form-grid{grid-template-columns:minmax(0,1fr);gap:var(--mobile-section-gap)}
@@ -831,13 +973,28 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
   .confirm-dialog .actions{margin-top:var(--mobile-section-gap)}
   .toast{right:var(--mobile-gutter-end);bottom:calc(4px + env(safe-area-inset-bottom))}
 }
+@media(max-width:389px){
+  .top:has(.nav:not(:empty)) .actions>.account-link{display:none}
+  .preferences-menu .compact-profile{display:flex;align-items:center;min-height:44px;overflow-wrap:anywhere}
+  .nav-item{padding-inline:3px}
+}
+@media(max-width:345px){
+  .nav-item{padding-inline:1px;font-size:11px}
+  .nav{grid-template-columns:repeat(4,minmax(44px,1fr))}
+  .preferences-menu>.gw-panel{right:-12px}
+  .library-controls{grid-template-columns:minmax(0,1fr)}
+  .detail-title>.actions{margin-left:auto}
+  .editor-head:has(.editor-tools) .tabs{flex-basis:100%}
+  .editor-tools .btn:not(.icon){padding-inline:4px}
+}
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}}
 `;
 
   function element(tag, className, text) {
     const node = document.createElement(tag);
     if (className) node.className = className;
-    if (text !== undefined) node.textContent = text;
+    if (typeof text === 'function') setText(node, text);
+    else if (text !== undefined) node.textContent = text;
     return node;
   }
 
@@ -861,12 +1018,12 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       try {
         await platform.writeSetting(wordWrapSetting, state.wordWrap);
       } catch {
-        inform('无法保存换行设置');
+        inform(t('无法保存换行设置', 'Could not save the wrap setting'));
       }
     }, 'btn ghost wrap-control');
-    toggle.append(icon('wrap'), element('span', '', '换行'));
-    toggle.setAttribute('aria-label', '换行');
-    toggle.title = '换行';
+    toggle.append(icon('wrap'), element('span', '', t('换行', 'Wrap')));
+    attr(toggle, 'aria-label', t('换行', 'Wrap'));
+    attr(toggle, 'title', t('换行', 'Wrap'));
     syncWordWrap = () => {
       toggle.setAttribute('aria-pressed', String(state.wordWrap));
       editor.classList.toggle('word-wrap', state.wordWrap);
@@ -876,6 +1033,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
   }
 
   const iconPaths = {
+    settings: 'M4 7h6m4 0h6M4 17h10m4 0h2M14 7a2 2 0 1 1-4 0 2 2 0 1 1 4 0Zm4 10a2 2 0 1 1-4 0 2 2 0 1 1 4 0Z',
     wrap: 'M3 6h18M3 12h14a3 3 0 0 1 0 6h-5m3-3-3 3 3 3M3 18h5',
     search: 'm21 21-4.3-4.3M19 11a8 8 0 1 1-16 0 8 8 0 0 1 16 0Z',
     check: 'm5 12 4 4L19 6',
@@ -913,8 +1071,8 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
   function iconButton(name, label, onClick, className = 'btn ghost icon') {
     const control = button('', onClick, className);
     control.append(icon(name));
-    control.title = label;
-    control.setAttribute('aria-label', label);
+    if (name !== 'refresh') attr(control, 'title', label);
+    attr(control, 'aria-label', label);
     return control;
   }
 
@@ -939,22 +1097,31 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     return element('span', 'pill ' + kind, text);
   }
 
+  function createdTooltip(value) {
+    const seconds = (new Date(value).getTime() - Date.now()) / 1000;
+    if (!Number.isFinite(seconds)) return '';
+    const [unit, length] = [['year', 31536000], ['month', 2592000], ['day', 86400], ['hour', 3600],
+      ['minute', 60], ['second', 1]].find(([, size]) => Math.abs(seconds) >= size) || ['second', 1];
+    const relative = new Intl.RelativeTimeFormat(preferences.locale, { numeric: 'auto' }).format(Math.round(seconds / length), unit);
+    return translate('创建于 ', 'Created ') + formatDateTime(value) + ' · ' + relative;
+  }
+
   function formatDate(value) {
     const date = new Date(value);
-    return Number.isFinite(date.getTime()) ? new Intl.DateTimeFormat('zh-CN', {
+    return Number.isFinite(date.getTime()) ? new Intl.DateTimeFormat(preferences.locale, {
       year: 'numeric', month: '2-digit', day: '2-digit',
     }).format(date) : '';
   }
 
   function titleOf(item) {
-    return item.title || item.filename || item.files?.[0]?.name || '未命名 Gist';
+    return item.title || item.filename || item.files?.[0]?.name || t('未命名 Gist', 'Untitled Gist');
   }
 
   function publicLabel(isPublic) {
-    return isPublic ? '公开' : 'Secret';
+    return isPublic ? t('公开', 'Public') : 'Secret';
   }
 
-  const workspaceName = 'Gist 工作台';
+  const workspaceName = t('Gist 工作台', 'Gist Workspace');
   const workspaceIconUrl = '__GIST_ICON__';
 
   function workspaceIcon() {
@@ -974,33 +1141,64 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
   });
   workspaceLauncher.setOpen(false);
   const dialog = element('dialog');
-  dialog.setAttribute('aria-label', workspaceName);
+  attr(dialog, 'aria-label', workspaceName);
   const topWrap = element('div', 'top-wrap');
   const top = element('header', 'shell top');
   const brand = login ? button('', () => setScope('language'), 'identity') : element('div', 'identity');
   if (login) {
-    brand.setAttribute('aria-label', 'Gist 工作台，返回代码库');
-    brand.title = '返回代码库';
+    attr(brand, 'aria-label', t('Gist 工作台，返回代码库', 'Gist Workspace, back to library'));
+    attr(brand, 'title', t('返回代码库', 'Back to library'));
   }
   brand.append(workspaceIcon(), element('span', 'brand', workspaceName));
   const nav = element('nav', 'nav');
-  nav.setAttribute('aria-label', '工作台导航');
+  attr(nav, 'aria-label', t('工作台导航', 'Workspace navigation'));
   const topActions = element('div', 'actions');
+  const preferencesMenu = element('details', 'preferences-menu');
+  const preferencesTrigger = element('summary', 'btn ghost icon disclosure');
+  const preferencesLabel = t('控制面板', 'Control panel');
+  attr(preferencesTrigger, 'aria-label', preferencesLabel);
+  attr(preferencesTrigger, 'title', preferencesLabel);
+  preferencesTrigger.append(icon('settings'));
+  const preferencePanel = globalThis.gistWorkspaceLauncher.controlPanel({
+    onDismiss: () => {
+      preferencesMenu.open = false;
+      preferencesTrigger.focus({ preventScroll: true });
+    },
+  });
+  preferencesMenu.append(preferencesTrigger, preferencePanel);
+  dismissibleDisclosure(preferencesMenu);
+  preferencesMenu.addEventListener('focusout', event => {
+    if (event.relatedTarget && !preferencesMenu.contains(event.relatedTarget)) preferencesMenu.open = false;
+  });
+  topActions.append(preferencesMenu);
   top.append(brand, nav, topActions);
   topWrap.append(top);
   const main = element('main', 'shell content');
-  const workspaceClose = iconButton('close', '关闭 Gist 工作台', closeWorkspace, 'btn ghost icon workspace-close');
+  const workspaceClose = iconButton('close', t('关闭 Gist 工作台', 'Close Gist Workspace'), closeWorkspace, 'btn ghost icon workspace-close');
+  topActions.append(workspaceClose);
   const toast = element('div', 'toast');
   toast.hidden = true;
   toast.setAttribute('role', 'status');
   dialog.append(topWrap, main, toast);
   shadow.append(dialog);
 
+  let lastLocale;
+  preferences.subscribe(() => {
+    dialog.dataset.theme = preferences.scheme;
+    if (lastLocale === preferences.locale) return;
+    lastLocale = preferences.locale;
+    dialog.lang = lastLocale;
+    for (const node of shadow.querySelectorAll('[data-localized]')) {
+      bindings.get(node)?.forEach(update => update());
+    }
+    if (state.open) document.title = workspaceName();
+  });
+
   let toastTimeout;
   let confirmation;
   function inform(message) {
     clearTimeout(toastTimeout);
-    toast.textContent = message;
+    setText(toast, message);
     toast.hidden = false;
     toastTimeout = setTimeout(() => { toast.hidden = true; }, 3200);
   }
@@ -1017,7 +1215,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     const status = element('p', 'heading-meta');
     status.setAttribute('role', 'status');
     status.hidden = true;
-    const cancel = button('取消', () => prompt.close(), 'btn ghost');
+    const cancel = button(t('取消', 'Cancel'), () => prompt.close(), 'btn ghost');
     cancel.autofocus = true;
     const approve = button(label, async event => {
       if (!event.isTrusted || !prompt.open || state.actionPending) return;
@@ -1030,14 +1228,14 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       cancel.disabled = approve.disabled = true;
       status.hidden = false;
       status.classList.remove('notice');
-      status.textContent = working;
+      setText(status, working);
       try {
         await action();
         prompt.close('confirmed');
         inform(success);
       } catch (error) {
         status.classList.add('notice');
-        status.textContent = error.message;
+        setText(status, errorMessage(error));
       } finally {
         state.actionPending = false;
         cancel.disabled = approve.disabled = false;
@@ -1090,6 +1288,13 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
   let restoreTabIdentity;
   let workspaceViewport;
 
+  function updateQueryPlaceholder(query) {
+    const label = usingPublicSearch() ? t('在结果中搜索', 'Search within results') :
+      compactLayout.matches ? t('搜索 Gist', 'Search Gists') :
+      t('搜索标题、文件名、语言或标签', 'Search by title, filename, language or tag');
+    attr(query, 'placeholder', label);
+  }
+
   function placeLibraryLanguage() {
     const panel = main.querySelector('.language-panel');
     if (!panel) return;
@@ -1100,6 +1305,8 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
   compactLayout.addEventListener('change', () => {
     if (!state.open) return;
     placeLibraryLanguage();
+    const query = shadow.getElementById('library-query');
+    if (query) updateQueryPlaceholder(query);
   });
 
   function showWorkspaceTabIdentity() {
@@ -1114,9 +1321,9 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
 
     function update() {
       const currentTitle = head.querySelector(':scope > title');
-      if (currentTitle !== titleNode || currentTitle?.textContent !== workspaceName) {
+      if (currentTitle !== titleNode || currentTitle?.textContent !== workspaceName()) {
         nativeTitle = currentTitle?.textContent;
-        document.title = workspaceName;
+        document.title = workspaceName();
         titleNode = head.querySelector(':scope > title');
       }
       for (const link of head.querySelectorAll('link[rel~="icon" i]')) {
@@ -1138,7 +1345,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
 
     return () => {
       observer.disconnect();
-      if (titleNode?.parentNode === head && titleNode.textContent === workspaceName) {
+      if (titleNode?.parentNode === head && titleNode.textContent === workspaceName()) {
         if (nativeTitle === undefined) titleNode.remove();
         else titleNode.textContent = nativeTitle;
       }
@@ -1154,7 +1361,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
   }
 
   function toggleWorkspace() {
-    if (state.open) closeWorkspace({ restorePage: true });
+    if (state.open) closeWorkspace();
     else openWorkspace();
   }
 
@@ -1182,8 +1389,12 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     notifyWorkspaceState();
   }
 
+  function normalizedPathname(pathname) {
+    return pathname.toLowerCase().replace(/\/$/, '') || '/';
+  }
+
   function isStarredPath(path) {
-    return path === '/starred' || path === starredPath.toLowerCase();
+    return path === starredPath.toLowerCase();
   }
 
   function openCurrentPage() {
@@ -1193,10 +1404,10 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     }
     const path = location.pathname.replace(/\/$/, '');
     if (!path) {
-      setScope('language');
+      newGist(true);
       return;
     }
-    const gist = path.replace(/\/edit$/, '');
+    const gist = path.replace(/\/edit$/i, '');
     const match = gist.match(gistPath);
     if (match) {
       const edit = path !== gist && match[1].toLowerCase() === login.toLowerCase();
@@ -1207,7 +1418,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     const lowerPath = path.toLowerCase();
     if (isStarredPath(lowerPath)) {
       setScope('starred');
-    } else if (lowerPath === discoverPath || lowerPath === '/search') {
+    } else if (lowerPath === discoverPath || lowerPath === '/starred' || lowerPath === '/forked' || lowerPath === '/search') {
       const params = new URLSearchParams(lowerPath === '/search' ? location.search : '');
       const sort = Object.keys(searchSorts).find(key => {
         const [, field, direction] = searchSorts[key];
@@ -1229,9 +1440,9 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     if (state.saving || confirmation?.open) return;
     if (isDirty()) {
       confirmAction({
-        title: '放弃未保存的修改？',
-        message: '离开后，这次草稿中的修改会丢失。',
-        label: '放弃修改',
+        title: t('放弃未保存的修改？', 'Discard unsaved changes?'),
+        message: t('离开后，这次草稿中的修改会丢失。', 'Leaving will discard the changes in this draft.'),
+        label: t('放弃修改', 'Discard changes'),
         action,
       });
     } else action();
@@ -1240,19 +1451,40 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
   function nativeWorkspacePath() {
     if (state.view === 'edit') return state.draft.path ? state.draft.path + '/edit' : '/';
     if (state.view === 'detail') return state.detail.path + (state.detail.openInEditor ? '/edit' : '');
-    if (state.scope === 'language') return discoverPath;
+    if (state.scope === 'language') {
+      if (usingPublicSearch()) {
+        const params = new URLSearchParams({ q: state.publicQuery });
+        const [, field, direction] = searchSorts[state.publicSort] || searchSorts.best;
+        if (field) {
+          params.set('s', field);
+          params.set('o', direction);
+        }
+        return '/search?' + params.toString();
+      }
+      return discoverPath;
+    }
     return state.scope === 'starred' ? starredPath : profilePath;
   }
 
-  function closeWorkspace({ restorePage = false } = {}) {
-    leaveDraft(() => finishCloseWorkspace(restorePage));
+  function isSameNativePage(nativePath) {
+    const target = new URL(nativePath, location.origin);
+    const currentPath = normalizedPathname(location.pathname);
+    const targetPath = normalizedPathname(target.pathname);
+    if (currentPath !== targetPath) return false;
+    if (targetPath !== '/search') return true;
+    const currentParams = new URLSearchParams(location.search);
+    return (currentParams.get('q') || '').trim() === (target.searchParams.get('q') || '').trim() &&
+      (currentParams.get('s') || '') === (target.searchParams.get('s') || '') &&
+      (currentParams.get('o') || '') === (target.searchParams.get('o') || '');
   }
 
-  function finishCloseWorkspace(restorePage) {
+  function closeWorkspace() {
+    leaveDraft(finishCloseWorkspace);
+  }
+
+  function finishCloseWorkspace() {
     const nativePath = login ? nativeWorkspacePath() : location.pathname;
-    const currentPath = location.pathname.toLowerCase().replace(/\/$/, '') || '/';
-    const samePage = currentPath === nativePath.toLowerCase() ||
-      (nativePath === starredPath && isStarredPath(currentPath));
+    const samePage = !login || isSameNativePage(nativePath);
     if (state.view === 'library') state.libraryScroll = dialog.scrollTop;
     editorResizeObserver?.disconnect();
     syncWordWrap = undefined;
@@ -1267,6 +1499,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     rememberWorkspaceEntry(null);
     restoreTabIdentity?.();
     restoreTabIdentity = undefined;
+    preferencesMenu.open = false;
     dialog.close();
     workspaceViewport?.remove();
     workspaceViewport = undefined;
@@ -1274,7 +1507,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     workspaceLauncher.setOpen(false);
     workspaceLauncher.place();
     notifyWorkspaceState();
-    if (!restorePage && !samePage) location.assign(nativePath);
+    if (!samePage) location.assign(nativePath);
     else workspaceLauncher.focus();
   }
 
@@ -1286,7 +1519,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
 
   dialog.addEventListener('click', event => {
     const path = event.composedPath();
-    for (const menu of main.querySelectorAll('.pop-disclosure[open]')) {
+    for (const menu of dialog.querySelectorAll('.pop-disclosure[open]')) {
       if (!path.includes(menu)) menu.open = false;
     }
     const language = main.querySelector('.language-panel');
@@ -1368,7 +1601,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
         seen.add(path);
       } while (path);
     } catch (error) {
-      if (!signal.aborted) entry.error = error.message;
+      if (!signal.aborted) entry.error = errorMessage(error);
     } finally {
       await Promise.all(enrichments);
       entry.loading = false;
@@ -1457,7 +1690,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       const pending = requestPage(url, { signal: AbortSignal.any([signal, AbortSignal.timeout(20000)]) })
         .then(({ doc, url: responseUrl }) => {
           signal.throwIfAborted();
-          if (responseUrl.pathname !== '/search') throw new Error('GitHub 未返回搜索结果。');
+          if (responseUrl.pathname !== '/search') throw uiError(t('GitHub 未返回搜索结果。', 'GitHub did not return search results.'));
           const items = [...doc.querySelectorAll('.gist-snippet')].map(listingItem).filter(item => item?.isPublic);
           const count = [...doc.querySelectorAll('h2, h3')]
             .map(node => node.textContent.trim().match(/^([\d,]+) gist results?$/i)).find(Boolean);
@@ -1529,7 +1762,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
         if (request === publicSearch && refiningPublicSearch()) renderLoadedLibrary();
       }
     } catch (error) {
-      if (!request.controller.signal.aborted) request.refineError = error.message;
+      if (!request.controller.signal.aborted) request.refineError = errorMessage(error);
     } finally {
       request.scanning = false;
       if (request === publicSearch) renderLoadedLibrary();
@@ -1556,7 +1789,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       await readPublicPage(request, page, false);
       loaded = true;
     } catch (error) {
-      if (!request.controller.signal.aborted && request.activeLoad === load) request.error = error.message;
+      if (!request.controller.signal.aborted && request.activeLoad === load) request.error = errorMessage(error);
     } finally {
       if (request === publicSearch && request.activeLoad === load) {
         request.loading = false;
@@ -1577,6 +1810,11 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     const fallback = owner && owner.toLowerCase() === login?.toLowerCase() ? avatarUrl :
       'https://github.com/' + encodeURIComponent(owner || 'ghost') + '.png?size=80';
     const src = URL.parse(url || fallback, location.origin);
+    img.addEventListener('error', () => {
+      const initial = element('span', 'avatar avatar-initial', (owner || '?')[0].toUpperCase());
+      initial.setAttribute('aria-hidden', 'true');
+      img.replaceWith(initial);
+    }, { once: true });
     img.src = src?.protocol === 'https:' && /(^|\.)github(?:usercontent)?\.com$/i.test(src.hostname) ? src.href : fallback;
     return img;
   }
@@ -1608,20 +1846,20 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
   }
 
   function renderTop() {
-    if (!workspaceClose.isConnected) {
-      if (login) {
-        const create = button('创建', () => leaveDraft(() => newGist()), 'nav-item');
-        const library = button('代码库', () => setScope('language'), 'nav-item');
-        const mine = button('我的 Gist', () => setScope('mine'), 'nav-item');
-        const starred = button('我的收藏', () => setScope('starred'), 'nav-item');
-        nav.append(create, library, mine, starred);
-        const account = link('', profilePath, 'account-link');
-        account.setAttribute('aria-label', '打开 GitHub Gist 个人页');
-        account.title = '@' + login;
-        account.append(avatar(), element('span', 'account-name', '@' + login));
-        topActions.prepend(account);
-      }
-      topActions.append(workspaceClose);
+    if (login && !nav.childElementCount) {
+      const create = button(t('创建', 'Create'), () => leaveDraft(() => newGist()), 'nav-item');
+      const library = button(t('代码库', 'Library'), () => setScope('language'), 'nav-item');
+      const mine = button(t('我的 Gist', 'My Gists'), () => setScope('mine'), 'nav-item');
+      const starred = button(t('我的收藏', 'Starred'), () => setScope('starred'), 'nav-item');
+      nav.append(create, library, mine, starred);
+      const account = link('', profilePath, 'account-link');
+      attr(account, 'aria-label', t('打开 GitHub Gist 个人页', 'Open GitHub Gist profile'));
+      attr(account, 'title', '@' + login);
+      account.append(avatar(), element('span', 'account-name', '@' + login));
+      topActions.prepend(account);
+      const compactProfile = link('@' + login + ' ↗', profilePath, 'compact-profile');
+      attr(compactProfile, 'aria-label', t('打开 GitHub Gist 个人页', 'Open GitHub Gist profile'));
+      preferencePanel.append(compactProfile);
     }
     const active = state.view === 'edit' ? (state.draft?.path ? '' : 'create') : state.scope;
     [...nav.children].forEach((control, index) => {
@@ -1638,7 +1876,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     syncWordWrap = undefined;
     main.replaceChildren();
     if (!login) {
-      main.append(element('h1', '', '我的 Gist'), element('p', 'empty', '登录 GitHub Gist 后重新打开工作台。'));
+      main.append(element('h1', '', t('我的 Gist', 'My Gists')), element('p', 'empty', t('登录 GitHub Gist 后重新打开工作台。', 'Sign in to GitHub Gist and reopen the workspace.')));
       return;
     }
     if (state.view === 'library') {
@@ -1656,22 +1894,22 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     const byLanguage = state.scope === 'language';
     const remote = usingPublicSearch();
     const starred = state.scope === 'starred';
-    const pageTitle = byLanguage ? '代码库' : state.scope === 'starred' ? '我的收藏' : '我的 Gist';
-    const intro = byLanguage ? '按语言整理我的 Gist，也可以用关键词搜索 GitHub 上的公开 Gist。' :
-      state.scope === 'starred' ? '查找你收藏过的代码片段、文档和提示词。' : '查找和管理你创建的代码片段、文档和提示词。';
+    const pageTitle = byLanguage ? t('代码库', 'Library') : state.scope === 'starred' ? t('我的收藏', 'Starred') : t('我的 Gist', 'My Gists');
+    const intro = byLanguage ? t('按语言整理我的 Gist，也可以用关键词搜索 GitHub 上的公开 Gist。', 'Browse your Gists by language or search public Gists on GitHub.') :
+      state.scope === 'starred' ? t('查找你收藏过的代码片段、文档和提示词。', 'Find snippets, documents and prompts you’ve starred.') : t('查找和管理你创建的代码片段、文档和提示词。', 'Find and manage your snippets, documents and prompts.');
     const pageHeader = element('div', 'page-heading');
     const caption = element('div');
     const description = element('p', 'heading-meta');
     if (byLanguage) description.append(element('span', 'desktop-copy', intro),
-      element('span', 'mobile-copy', '按语言浏览我的 Gist，也可以搜索公开 Gist。'));
-    else description.textContent = intro;
+      element('span', 'mobile-copy', t('按语言浏览我的 Gist，也可以搜索公开 Gist。', 'Browse by language or search public Gists.')));
+    else setText(description, intro);
     caption.append(element('h1', '', pageTitle), description);
     pageHeader.append(caption);
     const header = element('div', 'headline');
     const heading = element('div', 'library-heading');
     const summary = element('span', 'heading-meta');
     summary.id = 'library-count';
-    const title = element('h2', '', byLanguage ? '我的 Gist' : '全部结果');
+    const title = element('h2', '', byLanguage ? t('我的 Gist', 'My Gists') : t('全部结果', 'All results'));
     if (byLanguage) title.id = 'code-library-heading';
     heading.append(title, summary);
 
@@ -1683,7 +1921,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     }, 'btn dropdown-trigger library-filter-toggle');
     filterToggle.setAttribute('aria-controls', controls.id);
     filterToggle.setAttribute('aria-expanded', String(mobileFiltersExpanded));
-    filterToggle.append(element('span', '', '筛选'), icon('down'));
+    filterToggle.append(element('span', '', t('筛选', 'Filters')), icon('down'));
     controls.addEventListener('keydown', event => {
       if (event.key !== 'Escape' || !compactLayout.matches || !mobileFiltersExpanded) return;
       event.preventDefault();
@@ -1715,9 +1953,9 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       shadow.getElementById('library-query').focus({ preventScroll: true });
     }, 'btn');
     discover.id = 'discover-gist';
-    discover.setAttribute('aria-label', '搜索公开 Gist');
-    discover.append(element('span', 'desktop-copy', '搜索公开 Gist'), element('span', 'mobile-copy', '公开搜索'));
-    discover.title = '用当前关键词搜索 GitHub 的公开 Gist';
+    attr(discover, 'aria-label', t('搜索公开 Gist', 'Search Public Gists'));
+    discover.append(element('span', 'desktop-copy', t('搜索公开 Gist', 'Search Public Gists')), element('span', 'mobile-copy', t('公开搜索', 'Public')));
+    attr(discover, 'title', t('用当前关键词搜索 GitHub 的公开 Gist', 'Search GitHub for public Gists using these keywords'));
     function updateQuery() {
       if (query.value === state.query) return;
       state.query = query.value;
@@ -1727,15 +1965,14 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     }
     query.addEventListener('input', event => { if (!event.isComposing) updateQuery(); });
     query.addEventListener('compositionend', updateQuery);
-    const refresh = iconButton('refresh', '刷新结果', () => {
+    const refresh = iconButton('refresh', t('刷新结果', 'Refresh results'), () => {
       if (refreshingLibrary()) return;
       if (usingPublicSearch()) void startPublicSearch(publicSearch?.page);
       else void loadLibrary({ force: true });
     }, 'btn ghost icon refresh-button');
     refresh.id = 'library-refresh';
-    refresh.removeAttribute('title');
     search.append(icon('search'), query);
-    const clear = iconButton('close', '清除搜索', () => {
+    const clear = iconButton('close', t('清除搜索', 'Clear search'), () => {
       if (usingPublicSearch()) {
         stopPublicSearch();
         Object.assign(state, {
@@ -1752,8 +1989,8 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     }, 'btn ghost icon search-clear');
     clear.id = 'library-query-clear';
     search.append(clear);
-    const visibility = remote ? null : libraryFilterMenu('library-visibility', '类型', [
-      ['all', '全部'], ['public', '公开'], ['secret', 'Secret'],
+    const visibility = remote ? null : libraryFilterMenu('library-visibility', t('类型', 'Type'), [
+      ['all', t('全部', 'All')], ['public', t('公开', 'Public')], ['secret', 'Secret'],
     ], state.visibility, value => {
       state.visibility = value;
       state.page = 1;
@@ -1763,7 +2000,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     const sortOptions = Object.entries(remote ? searchSorts : librarySorts)
       .map(([key, [label]]) => [key, label]);
     const currentSort = remote ? state.publicSort : starred ? state.starredSort : state.personalSort;
-    const sort = libraryFilterMenu('library-sort', '排序', sortOptions, currentSort, value => {
+    const sort = libraryFilterMenu('library-sort', t('排序', 'Sort'), sortOptions, currentSort, value => {
       state.page = 1;
       if (remote) {
         state.publicSort = value;
@@ -1776,7 +2013,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     });
     controls.append(sort.menu);
     const { field: tagPicker, search: tag } = libraryTagPicker();
-    const reset = button('清除筛选', () => {
+    const reset = button(t('清除筛选', 'Reset filters'), () => {
       Object.assign(state, { tag: '', visibility: 'all', languages: [], page: 1 });
       visibility?.setValue('all');
       tag.value = '';
@@ -1790,7 +2027,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     if (!byLanguage) {
       controls.prepend(language);
       const current = location.pathname.replace(/\/$/, '').match(gistPath);
-      if (current) pageHeader.append(button('此页 Gist', () => openDetail(current[0])));
+      if (current) pageHeader.append(button(t('此页 Gist', 'Current Gist'), () => openDetail(current[0])));
     }
     heading.append(refresh);
     header.append(heading, filterToggle, controls);
@@ -1820,11 +2057,11 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     trigger.setAttribute('aria-haspopup', 'menu');
     const caption = element('span');
     const current = element('span');
-    caption.append(element('span', 'library-filter-trigger-label', label + '：'), current);
+    caption.append(element('span', 'library-filter-trigger-label', () => label() + translate('：', ': ')), current);
     trigger.append(caption, icon('down'));
     const panel = element('div', 'facet-popover dropdown-panel');
     panel.setAttribute('role', 'menu');
-    panel.setAttribute('aria-label', label);
+    attr(panel, 'aria-label', label);
     let selected;
     const controls = options.map(([key, text]) => {
       const choice = button('', () => {
@@ -1836,13 +2073,13 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       }, 'facet-option dropdown-option');
       choice.tabIndex = -1;
       choice.setAttribute('role', 'menuitemradio');
-      choice.append(icon('check'), text);
+      choice.append(icon('check'), element('span', '', text));
       return choice;
     });
     function setValue(next) {
       value = next;
       selected = options.findIndex(([key]) => key === value);
-      current.textContent = options[selected][1];
+      setText(current, options[selected][1]);
       controls.forEach((choice, index) => choice.setAttribute('aria-checked', String(index === selected)));
     }
     panel.append(...controls);
@@ -1876,11 +2113,11 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     const search = element('input', 'library-tag-search dropdown-trigger');
     search.id = 'library-tag';
     search.type = 'search';
-    search.placeholder = '搜索标签';
+    attr(search, 'placeholder', t('搜索标签', 'Filter by tag'));
     search.autocomplete = 'off';
     search.spellcheck = false;
     search.value = state.tag ? '#' + state.tag : '';
-    search.setAttribute('aria-label', search.placeholder);
+    attr(search, 'aria-label', t('搜索标签', 'Filter by tag'));
     search.setAttribute('role', 'combobox');
     search.setAttribute('aria-autocomplete', 'list');
     search.setAttribute('aria-expanded', 'false');
@@ -1891,9 +2128,9 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     const list = element('div', 'dropdown-list');
     list.id = 'library-tag-options';
     list.setAttribute('role', 'listbox');
-    list.setAttribute('aria-label', '标签建议');
+    attr(list, 'aria-label', t('标签建议', 'Tag suggestions'));
     search.setAttribute('aria-controls', list.id);
-    const empty = element('div', 'format-empty', '没有匹配的标签');
+    const empty = element('div', 'format-empty', t('没有匹配的标签', 'No matching tags'));
     empty.setAttribute('role', 'status');
     popup.append(list, empty);
     field.append(search, magnifier, popup);
@@ -2019,19 +2256,19 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     if (!byLanguage) {
       heading.append(element('span'), icon('down'));
       dismissibleDisclosure(panel);
-    } else heading.textContent = '编程语言';
+    } else setText(heading, t('编程语言', 'Languages'));
     heading.id = 'language-facet-label';
     const body = element('div', byLanguage ? 'facet-panel-body' : 'facet-popover dropdown-panel');
     const search = element('input', 'facet-search');
     search.id = 'language-facet-search';
     search.type = 'search';
-    search.placeholder = '搜索语言';
-    search.setAttribute('aria-label', search.placeholder);
+    attr(search, 'placeholder', t('搜索语言', 'Search languages'));
+    attr(search, 'aria-label', t('搜索语言', 'Search languages'));
     search.addEventListener('input', renderLibraryResults);
     const options = element('div', 'facet-options dropdown-list');
     options.id = 'language-list';
     options.setAttribute('role', 'group');
-    options.setAttribute('aria-label', '编程语言选项');
+    attr(options, 'aria-label', t('编程语言选项', 'Language options'));
     body.append(search, options);
     panel.append(heading);
     if (byLanguage) {
@@ -2042,7 +2279,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       toggle.id = 'language-facet-toggle';
       toggle.setAttribute('aria-controls', body.id);
       toggle.setAttribute('aria-expanded', 'false');
-      toggle.append(element('span', '', '编程语言'), icon('down'));
+      toggle.append(element('span', '', t('编程语言', 'Languages')), icon('down'));
       panel.append(toggle);
       panel.addEventListener('keydown', event => {
         if (event.key !== 'Escape' || !compactLayout.matches || toggle.getAttribute('aria-expanded') !== 'true') return;
@@ -2054,6 +2291,11 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     }
     panel.append(body);
     return panel;
+  }
+
+  function matchesLanguage(name, query) {
+    return name.toLowerCase().includes(query) ||
+      (name === 'Plain Text' && '纯文本'.includes(query)) || (name === 'Prompt' && '提示词'.includes(query));
   }
 
   function renderLanguageFacet(items, searching) {
@@ -2068,11 +2310,11 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       for (const language of item.languages) counts.set(language, (counts.get(language) || 0) + 1);
     }
     const selectedCount = state.languages.length;
-    const label = selectedCount ? '编程语言 · ' + selectedCount : '编程语言';
+    const label = selectedCount ? t('编程语言 · ' + selectedCount, 'Languages · ' + selectedCount) : t('编程语言', 'Languages');
     const trigger = shadow.getElementById('language-facet-toggle') || heading;
-    trigger.firstElementChild.textContent = label;
+    setText(trigger.firstElementChild, label);
     heading.parentElement.classList.toggle('is-filtered', selectedCount > 0);
-    const clear = button('全部语言', () => {
+    const clear = button(t('全部语言', 'All languages'), () => {
       state.languages = [];
       state.page = 1;
       renderLibraryResults();
@@ -2085,7 +2327,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     const formats = searching ? fileFormats.filter(({ name }) => counts.has(name))
       .sort((first, second) => counts.get(second.name) - counts.get(first.name)) : fileFormats;
     for (const { name, extensions } of formats) {
-      if (!name.toLowerCase().includes(query) && !extensions.some(extension => extension.startsWith(query))) continue;
+      if (!matchesLanguage(name, query) && !extensions.some(extension => extension.startsWith(query))) continue;
       const label = element('label', 'facet-option dropdown-option');
       const checkbox = element('input');
       checkbox.type = 'checkbox';
@@ -2102,7 +2344,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       label.append(checkbox, element('span', '', name), count);
       options.append(label);
     }
-    if (options.childElementCount === 1) options.append(element('p', 'facet-empty', '没有匹配的语言'));
+    if (options.childElementCount === 1) options.append(element('p', 'facet-empty', t('没有匹配的语言', 'No matching languages')));
     options.scrollTop = scroll;
     if (focusedLanguage !== undefined) {
       [...options.querySelectorAll('[data-language]')].find(control => control.dataset.language === focusedLanguage)?.focus({ preventScroll: true });
@@ -2126,14 +2368,14 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     refresh.setAttribute('aria-busy', String(refreshing));
     refresh.setAttribute('aria-disabled', String(refreshing));
     const title = shadow.getElementById('code-library-heading');
-    if (title) title.textContent = remote ? 'GitHub 搜索「' + state.publicQuery + '」' : '我的 Gist';
+    if (title) setText(title, remote ? t(`GitHub 搜索「${state.publicQuery}」`, `GitHub search for “${state.publicQuery}”`) : t('我的 Gist', 'My Gists'));
     const query = shadow.getElementById('library-query');
-    query.placeholder = remote ? '在结果中搜索' : '搜索标题、文件名、语言或标签';
-    query.setAttribute('aria-label', remote ? '在结果中搜索' : '搜索 Gist');
+    updateQueryPlaceholder(query);
+    attr(query, 'aria-label', remote ? t('在结果中搜索', 'Search within results') : t('搜索 Gist', 'Search Gists'));
     shadow.getElementById('library-reset-filters').hidden = !state.tag && !state.languages.length && visibility === 'all';
     const filterToggle = main.querySelector('.library-filter-toggle');
     const selectedFilters = state.languages.length + Number(Boolean(state.tag)) + Number(visibility !== 'all');
-    filterToggle.firstElementChild.textContent = selectedFilters ? '筛选 · ' + selectedFilters : '筛选';
+    setText(filterToggle.firstElementChild, selectedFilters ? t('筛选 · ' + selectedFilters, 'Filters · ' + selectedFilters) : t('筛选', 'Filters'));
     filterToggle.classList.toggle('is-filtered', selectedFilters > 0);
     const discover = shadow.getElementById('discover-gist');
     if (discover) {
@@ -2157,7 +2399,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       }
     }
     const updateTags = libraryTagSuggestions.get(shadow.getElementById('library-tag'));
-    updateTags([...tags.values()].sort((a, b) => a.localeCompare(b, 'zh-CN')));
+    updateTags([...tags.values()].sort((a, b) => a.localeCompare(b, preferences.locale)));
     const exactTag = tags.has(state.tag);
 
     const words = libraryFilterQuery().toLowerCase().split(/\s+/).filter(Boolean);
@@ -2170,7 +2412,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       if (!words.length) return true;
       const searchText = [item.title, item.filename, ...item.languages, ...item.tags.flatMap(tag => [tag, '#' + tag]), remote ? item.preview : '']
         .join(' ').toLowerCase();
-      return words.every(word => searchText.includes(word));
+      return words.every(word => searchText.includes(word) || item.languages.some(name => matchesLanguage(name, word)));
     });
     const searching = remote || words.length > 0;
     renderLanguageFacet(searching ? candidates : items, searching);
@@ -2179,7 +2421,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     const count = shadow.getElementById('library-count');
     const serverPaging = remote && !refining;
     const total = serverPaging ? publicSearch?.total ?? matches.length : matches.length;
-    count.textContent = (remote ? !error && (!loading || refining) : state.loaded) ? total + ' 条' : '';
+    setText(count, (remote ? !error && (!loading || refining) : state.loaded) ? t(total + ' 条', total + (total === 1 ? ' gist' : ' gists')) : '');
     state.visiblePaths = matches.map(item => item.path);
     const pageSize = 12;
     const pages = serverPaging ? publicSearch?.pages || 1 : Math.max(1, Math.ceil(matches.length / pageSize));
@@ -2191,19 +2433,22 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       message.setAttribute('role', 'alert');
       results.append(message);
     }
-    if (refining && publicSearch?.refineError) results.append(element('p', 'notice', '部分搜索结果加载失败。' + publicSearch.refineError));
+    if (refining && publicSearch?.refineError) {
+      const failure = publicSearch.refineError;
+      results.append(element('p', 'notice', () => translate('部分搜索结果加载失败。', 'Some results could not be loaded. ') + textOf(failure)));
+    }
     if (matches.length) {
       const grid = element('div', 'grid');
       const visible = serverPaging ? matches : matches.slice((currentPage - 1) * pageSize, currentPage * pageSize);
       for (const item of visible) grid.append(gistCard(item));
       results.append(grid);
     } else if (!loading && !error) {
-      results.append(element('p', 'empty', remote || items.length ? '没有符合条件的 Gist。' :
-        state.scope === 'starred' ? '还没有收藏的 Gist。' : '还没有 Gist。可以从顶部新建一条。'));
+      results.append(element('p', 'empty', remote || items.length ? t('没有符合条件的 Gist。', 'No matching Gists.') :
+        state.scope === 'starred' ? t('还没有收藏的 Gist。', 'You haven’t starred any Gists yet.') : t('还没有 Gist。可以从顶部新建一条。', 'No Gists yet. Choose Create to add one.')));
     }
     if (pages > 1) {
       const pager = element('nav', 'pager');
-      pager.setAttribute('aria-label', '结果分页');
+      attr(pager, 'aria-label', t('结果分页', 'Results pagination'));
       const selectPage = page => {
         dialog.scrollTop = 0;
         if (serverPaging) void startPublicSearch(page, { focusPage: true, reuse: true });
@@ -2219,11 +2464,11 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
         if (typeof label === 'number') {
           control.id = 'page-' + label;
           if (destination === currentPage) control.setAttribute('aria-current', 'page');
-          control.setAttribute('aria-label', '第 ' + label + ' 页');
+          attr(control, 'aria-label', t('第 ' + label + ' 页', 'Page ' + label));
         } else {
           const previous = label === '‹';
           control.replaceChildren(icon(previous ? 'left' : 'right'));
-          control.setAttribute('aria-label', previous ? '上一页' : '下一页');
+          attr(control, 'aria-label', previous ? t('上一页', 'Previous page') : t('下一页', 'Next page'));
         }
         pager.append(control);
       };
@@ -2240,7 +2485,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     }
     if (loading) {
       const status = refining && (publicSearch?.scanning || refineTimer !== undefined) ?
-        '正在筛选 GitHub 搜索结果…' : remote ? '正在搜索 GitHub Gist…' : '正在读取 Gist…';
+        t('正在筛选 GitHub 搜索结果…', 'Filtering GitHub search results…') : remote ? t('正在搜索 GitHub Gist…', 'Searching GitHub Gist…') : t('正在读取 Gist…', 'Loading Gists…');
       const pending = element('p', 'pending', status);
       pending.setAttribute('role', 'status');
       results.prepend(pending);
@@ -2251,10 +2496,12 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     if (!value) return '';
     const date = new Date(value);
     if (!Number.isFinite(date.getTime())) return formatDate(value);
-    return new Intl.DateTimeFormat('sv-SE', {
+    return new Intl.DateTimeFormat(preferences.locale, {
       year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit',
     }).format(date);
   }
+
+  const unfoldedCards = new WeakSet();
 
   function gistCard(item) {
     const card = element('article', 'card');
@@ -2262,35 +2509,43 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     const header = element('div', 'card-header');
     const titles = element('div', 'flex-text');
     const title = button(titleOf(item), () => openDetail(item.path), 'card-title card-open');
-    title.setAttribute('aria-label', '打开 ' + titleOf(item));
-    title.title = titleOf(item);
+    attr(title, 'aria-label', () => translate('打开 ', 'Open ') + textOf(titleOf(item)));
+    attr(title, 'title', titleOf(item));
     const filename = element('span', 'card-file', item.filename);
-    filename.title = item.filename;
+    attr(filename, 'title', item.filename);
     const meta = element('div', 'card-meta');
     meta.append(filename);
     if (item.date) {
-      const date = element('time', '', formatDate(item.date));
+      const date = element('time', '', () => formatDate(item.date));
       date.dateTime = item.date;
-      date.title = '创建于 ' + formatDateTime(item.date);
+      attr(date, 'title', () => createdTooltip(item.date));
       meta.append(date);
     }
     titles.append(title, meta);
     header.append(avatar(item.avatar, item.owner), titles);
 
-    const menuActions = [link('原始 Gist ↗', item.path), link('修订记录 ↗', item.path + '/revisions')];
-    if (item.owner === login) menuActions.push(link('原生编辑 ↗', item.path + '/edit'));
-    header.append(moreMenu(titleOf(item) + ' 操作', menuActions));
+    const menuActions = [link(t('原始 Gist ↗', 'View on GitHub ↗'), item.path), link(t('修订记录 ↗', 'Revisions ↗'), item.path + '/revisions')];
+    if (item.owner === login) menuActions.push(link(t('原生编辑 ↗', 'Edit on GitHub ↗'), item.path + '/edit'));
+    header.append(moreMenu(() => textOf(titleOf(item)) + translate(' 操作', ' actions'), menuActions));
 
     const preview = button('', () => openDetail(item.path), 'card-preview');
     preview.tabIndex = -1;
-    preview.setAttribute('aria-label', '查看 ' + titleOf(item));
+    attr(preview, 'aria-label', () => translate('查看 ', 'View ') + textOf(titleOf(item)));
     if (item.preview.trim()) preview.append(sourceBlock(item.preview, item.filename, true));
-    else preview.append(element('span', 'preview preview-placeholder', '暂无代码预览，请打开 Gist 查看'));
+    else preview.append(element('span', 'preview preview-placeholder', t('暂无代码预览，请打开 Gist 查看', 'No preview available. Open the Gist to view it.')));
 
     const tags = element('div', 'card-foot');
     tags.append(visibilityPill(item.isPublic));
-    for (const language of item.languages) tags.append(pill(language, 'language'));
-    for (const tag of item.tags.slice(0, 4)) {
+    const overflow = [];
+    // Reserve space for both kinds of metadata, even on very large multi-file Gists.
+    const languageLimit = item.tags.length >= 3 ? 3 : 4;
+    const tagLimit = Math.min(4, 6 - Math.min(languageLimit, item.languages.length));
+    for (const [index, language] of item.languages.entries()) {
+      const chip = pill(language, 'language');
+      if (index >= languageLimit) overflow.push(chip);
+      tags.append(chip);
+    }
+    for (const [index, tag] of item.tags.entries()) {
       const key = tagKey(tag) || tag;
       const chip = button('#' + tag, () => {
         state.tag = state.tag === key ? '' : key;
@@ -2303,19 +2558,37 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
         (compactLayout.matches && !mobileFiltersExpanded ? toggle : search).focus({ preventScroll: true });
       }, 'tag-chip');
       chip.setAttribute('aria-pressed', String(state.tag === key));
+      if (index >= tagLimit) overflow.push(chip);
       tags.append(chip);
+    }
+    if (overflow.length) {
+      const toggle = button('', () => {
+        if (unfoldedCards.has(item)) unfoldedCards.delete(item);
+        else unfoldedCards.add(item);
+        update();
+      }, 'tag-chip chip-toggle');
+      function update() {
+        const expanded = unfoldedCards.has(item);
+        for (const chip of overflow) chip.hidden = !expanded;
+        toggle.setAttribute('aria-expanded', String(expanded));
+        setText(toggle, expanded ? t('收起', 'Less') : '+' + overflow.length);
+        attr(toggle, 'aria-label', expanded ? t('收起', 'Show less') :
+          t(`再显示 ${overflow.length} 个语言和标签`, `Show ${overflow.length} more languages and tags`));
+      }
+      update();
+      tags.append(toggle);
     }
     const footer = element('div', 'card-actions');
     for (const [name, label, count, path] of [
-      ['star', '收藏', item.stars, '/stargazers'], ['fork', 'Fork', item.forks, '/forks'],
-      ['comment', '评论', item.comments, '#comments'],
+      ['star', t('收藏', 'Stars'), item.stars, '/stargazers'], ['fork', t('Fork', 'Forks'), item.forks, '/forks'],
+      ['comment', t('评论', 'Comments'), item.comments, '#comments'],
     ]) {
       const stat = withIcon(link(count, item.path + path, 'btn ghost card-stat'), name);
-      stat.setAttribute('aria-label', label + ' ' + count);
-      stat.title = label + ' ' + count;
+      attr(stat, 'aria-label', () => label() + ' ' + count);
+      attr(stat, 'title', () => label() + ' ' + count);
       footer.append(stat);
     }
-    footer.append(withIcon(button('分享', event => showShare(item, event.currentTarget), 'btn ghost share-chip'), 'share'));
+    footer.append(withIcon(button(t('分享', 'Share'), event => showShare(item, event.currentTarget), 'btn ghost share-chip'), 'share'));
     const bottom = element('div', 'card-bottom');
     bottom.append(tags, footer);
     card.append(header, preview, bottom);
@@ -2709,7 +2982,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     if (preview) source.setAttribute('aria-hidden', 'true');
     else {
       source.tabIndex = 0;
-      source.setAttribute('aria-label', filename + ' 源码');
+      attr(source, 'aria-label', t(filename + ' 源码', filename + ' source'));
     }
     const limit = preview ? 8 : 2500;
     const normalized = content.replace(/\r\n?/g, '\n').replace(/\n$/, '');
@@ -2726,7 +2999,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       row.append(number, text);
       source.append(row);
     }
-    if (!preview && truncated) source.append(element('p', 'editor-notice', '预览到第 ' + limit + ' 行，可复制全文或打开 Raw。'));
+    if (!preview && truncated) source.append(element('p', 'editor-notice', t(`预览到第 ${limit} 行，可复制全文或打开 Raw。`, `Showing the first ${limit} lines. Copy the full file or open Raw.`)));
     return source;
   }
 
@@ -2761,8 +3034,9 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       const result = await fetch(sameSite(file.raw), {
         mode: 'cors', credentials: 'omit', signal: AbortSignal.timeout(8000), cache: 'force-cache',
       });
-      if (!result.ok) throw new Error('Raw ' + result.status);
-      if (!/^https:\/\/gist(?:\.github|\.githubusercontent)\.com\//i.test(result.url)) throw new Error('Unexpected Raw origin');
+      if (!result.ok || !/^https:\/\/gist(?:\.github|\.githubusercontent)\.com\//i.test(result.url)) {
+        return { ...file, content: file.visibleCode, incomplete: true };
+      }
       return { ...file, content: await result.text() };
     } catch {
       return { ...file, content: file.visibleCode, incomplete: true };
@@ -2775,7 +3049,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       const node = body.closest('[id^="gistcomment-"], .timeline-comment') || body.closest('.js-comment-container');
       return {
         body,
-        author: node.querySelector('a.author')?.textContent.trim() || 'GitHub 用户',
+        author: node.querySelector('a.author')?.textContent.trim(),
         avatar: node.querySelector('img.avatar')?.getAttribute('src'),
         date: node.querySelector('relative-time')?.getAttribute('datetime'),
         anchor: node.closest('[id^="gistcomment-"]')?.id,
@@ -2836,7 +3110,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       const files = native ? native.files.map(file => ({ ...publicFiles.find(entry => entry.name === file.name), ...file })) :
         await Promise.all(publicFiles.map(readPublicFile));
       if (requestId !== state.detailRequest) return;
-      if (!files.length) throw new Error('GitHub 未返回可查看的文件。');
+      if (!files.length) throw uiError(t('GitHub 未返回可查看的文件。', 'GitHub did not return any files to display.'));
       const detailsDescription = page.doc.querySelector('.gist-content [itemprop="about"], .gist-content .gist-description, .gist-description');
       const description = native?.description ?? detailsDescription?.textContent?.trim() ??
         item?.title ?? page.doc.querySelector('meta[property="og:title"]')?.content ?? '';
@@ -2860,7 +3134,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       void readSubscription(state.detail);
     } catch (error) {
       if (requestId !== state.detailRequest) return;
-      state.detail = { path, error: error.message, openInEditor: edit };
+      state.detail = { path, error: errorMessage(error), openInEditor: edit };
     }
     if (!state.open) return;
     if (edit && state.detail.editable) {
@@ -2894,7 +3168,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       method: 'POST', body, mode: 'same-origin', credentials: 'same-origin',
       headers: { Accept: 'text/html' }, signal: AbortSignal.timeout(20000),
     });
-    if (!response.ok) throw new Error('GitHub Gist 返回 HTTP ' + response.status + '。');
+    if (!response.ok) throw uiError(t(`GitHub Gist 返回 HTTP ${response.status}。`, `GitHub Gist returned HTTP ${response.status}.`));
     return response;
   }
 
@@ -2907,12 +3181,12 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       if (state.detail === item) {
         if (values?.['comment[body]']) state.commentDraft = { body: '', uploading: false, status: '' };
         await openDetail(item.path, null, { selection });
-        if (verify && !verify(state.detail)) throw new Error('GitHub 返回的状态未更新，请到原始 Gist 确认。');
+        if (verify && !verify(state.detail)) throw uiError(t('GitHub 返回的状态未更新，请到原始 Gist 确认。', 'GitHub did not reflect the change. Check the original Gist.'));
       }
-      inform(message || 'GitHub 已接收操作');
+      inform(message || t('GitHub 已接收操作', 'GitHub received the request'));
       return true;
     } catch (error) {
-      inform(error.message);
+      inform(errorMessage(error));
       return false;
     } finally {
       state.actionPending = false;
@@ -2922,7 +3196,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
   async function toggleStar(item) {
     const wasStarred = item.actions.isStarred;
     const saved = await runAction(item, item.actions.star, {
-      message: wasStarred ? '已取消 Star' : '已 Star',
+      message: wasStarred ? t('已取消 Star', 'Unstarred') : t('已 Star', 'Starred'),
       verify: next => next.actions && next.actions.isStarred !== wasStarred,
     });
     if (saved) invalidateLibrary('starred');
@@ -2934,7 +3208,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     const check = await fetch(sameSite(item.path), {
       cache: 'no-store', mode: 'same-origin', credentials: 'same-origin', signal: AbortSignal.timeout(20000),
     });
-    if (check.status !== 404) throw new Error('GitHub 未确认删除，请打开原始 Gist 检查。');
+    if (check.status !== 404) throw uiError(t('GitHub 未确认删除，请打开原始 Gist 检查。', 'GitHub did not confirm deletion. Check the original Gist.'));
     invalidateLibrary();
     if (usingPublicSearch()) void startPublicSearch(publicSearch?.page);
     toLibrary();
@@ -2943,7 +3217,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
   async function publishGist(item) {
     const { doc } = await requestPage(item.path + '/edit');
     const action = readAction(doc, item.path + '/make_public', 'put');
-    if (!action) throw new Error('GitHub 未提供转为公开的表单，请打开原始 Gist 检查。');
+    if (!action) throw uiError(t('GitHub 未提供转为公开的表单，请打开原始 Gist 检查。', 'GitHub did not provide a form to make this Gist public. Check the original Gist.'));
     await postNativeForm(action);
     const selection = state.selection;
     await openDetail(item.path, null, { selection });
@@ -2951,7 +3225,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       state.detail = item;
       state.selection = selection;
       render();
-      throw new Error('GitHub 未确认公开，请打开原始 Gist 检查。');
+      throw uiError(t('GitHub 未确认公开，请打开原始 Gist 检查。', 'GitHub did not confirm the visibility change. Check the original Gist.'));
     }
     invalidateLibrary();
     void loadLibrary();
@@ -2964,14 +3238,14 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       const response = await postNativeForm(item.actions.fork);
       const path = sameSite(response.url).pathname.replace(/\/$/, '');
       if (path === item.path || path.match(gistPath)?.[1]?.toLowerCase() !== login.toLowerCase()) {
-        throw new Error('GitHub 没有返回新 Fork，请在原始 Gist 确认。');
+        throw uiError(t('GitHub 没有返回新 Fork，请在原始 Gist 确认。', 'GitHub did not return a new fork. Check the original Gist.'));
       }
       await openDetail(path);
       invalidateLibrary('mine');
-      inform('已 Fork 到我的 Gist');
+      inform(t('已 Fork 到我的 Gist', 'Forked to My Gists'));
       if (librarySource(state.scope) === 'mine') void loadLibrary();
     } catch (error) {
-      inform(error.message);
+      inform(errorMessage(error));
     } finally {
       state.actionPending = false;
     }
@@ -2981,17 +3255,17 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     const container = shadow.getElementById('gist-subscription');
     if (!container || !item.subscription) return;
     const subscribed = item.isSubscribed;
-    const control = button(subscribed ? '取消订阅' : '订阅', async () => {
+    const control = button(subscribed ? t('取消订阅', 'Unsubscribe') : t('订阅', 'Subscribe'), async () => {
       if (state.actionPending) return;
       state.actionPending = true;
       control.disabled = true;
       try {
         await postNativeForm(item.subscription);
         await readSubscription(item);
-        if (item.isSubscribed === subscribed) throw new Error('GitHub 未返回新的订阅状态。');
-        inform(subscribed ? '已取消订阅' : '已订阅');
+        if (item.isSubscribed === subscribed) throw uiError(t('GitHub 未返回新的订阅状态。', 'GitHub did not return the new subscription status.'));
+        inform(subscribed ? t('已取消订阅', 'Unsubscribed') : t('已订阅', 'Subscribed'));
       } catch (error) {
-        inform(error.message);
+        inform(errorMessage(error));
       } finally {
         control.disabled = false;
         state.actionPending = false;
@@ -3015,8 +3289,8 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     const menu = element('details', 'card-menu');
     const summary = element('summary', 'btn icon disclosure dropdown-trigger');
     summary.append(icon('more'));
-    summary.setAttribute('aria-label', label);
-    summary.title = label;
+    attr(summary, 'aria-label', label);
+    attr(summary, 'title', label);
     const panel = element('div', 'card-menu-actions dropdown-panel');
     panel.append(...children);
     panel.addEventListener('click', event => {
@@ -3032,7 +3306,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
 
   function newExternalLink(text, href, className = 'btn') {
     const url = new URL(href, location.origin);
-    if (!['https:', 'http:', 'x-github-client:'].includes(url.protocol)) throw new Error('Unsupported link');
+    if (!['https:', 'http:', 'x-github-client:'].includes(url.protocol)) throw uiError(t('不支持的链接。', 'Unsupported link.'));
     const anchor = element('a', className, text);
     anchor.href = url.href;
     anchor.target = '_blank';
@@ -3044,48 +3318,48 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     const share = element('dialog', 'share-dialog');
     share.setAttribute('aria-labelledby', 'share-heading');
     const heading = element('div', 'share-heading');
-    const title = element('h2', '', '分享 Gist');
+    const title = element('h2', '', t('分享 Gist', 'Share Gist'));
     title.id = 'share-heading';
-    heading.append(title, iconButton('close', '关闭分享面板', () => share.close()));
+    heading.append(title, iconButton('close', t('关闭分享面板', 'Close share dialog'), () => share.close()));
     const origin = location.origin;
     const url = sameSite(item.path).href;
     const id = item.path.match(gistPath)[2];
     const values = [
-      ['链接', url], ['嵌入', '<script src="' + url + '.js"><' + '/script>'],
+      [t('链接', 'Link'), url], [t('嵌入', 'Embed'), '<script src="' + url + '.js"><' + '/script>'],
       ['HTTPS', origin + '/' + id + '.git'], ['SSH', 'git@gist.github.com:' + id + '.git'],
     ];
     if (file?.raw) values.push(['Raw', sameSite(file.raw).href]);
-    const pick = libraryFilterMenu('share-type', '分享方式', values.map(([name]) => [name, name]), '链接', update);
+    const pick = libraryFilterMenu('share-type', t('分享方式', 'Share via'), values.map(([name], index) => [index, name]), 0, update);
     const field = element('input');
     field.readOnly = true;
-    field.setAttribute('aria-label', '分享内容');
+    attr(field, 'aria-label', t('分享内容', 'Share content'));
     const status = element('p', 'share-status');
     status.setAttribute('role', 'status');
-    const copy = button('复制', async () => {
+    const copy = button(t('复制', 'Copy'), async () => {
       const value = field.value;
       try {
         await navigator.clipboard.writeText(value);
-        if (field.value === value) status.textContent = '已复制到剪贴板。';
+        if (field.value === value) setText(status, t('已复制到剪贴板。', 'Copied to clipboard.'));
       } catch {
         if (field.value !== value) return;
         field.focus();
         field.select();
-        status.textContent = '无法自动复制，请手动复制选中的内容。';
+        setText(status, t('无法自动复制，请手动复制选中的内容。', 'Could not copy automatically. Copy the selected text manually.'));
       }
     }, 'btn primary');
     copy.autofocus = true;
     function update(type) {
-      field.value = values.find(([name]) => name === type)[1];
-      status.textContent = '';
+      field.value = values[type][1];
+      setText(status, '');
     }
-    update('链接');
+    update(0);
     const choices = element('div', 'share-controls');
     const value = element('div', 'share-value');
     value.append(field, copy);
     choices.append(pick.menu, value, status);
     share.append(heading, element('p', 'heading-meta', titleOf(item)), choices);
-    if (!item.isPublic) share.append(element('p', 'notice', 'Secret Gist 未公开列出，但任何知道链接的人都可以访问。'));
-    share.append(link('在 GitHub 打开 ↗', item.path, 'btn ghost'));
+    if (!item.isPublic) share.append(element('p', 'notice', t('Secret Gist 未公开列出，但任何知道链接的人都可以访问。', 'Secret Gists are unlisted, but anyone with the link can view them.')));
+    share.append(link(t('在 GitHub 打开 ↗', 'Open on GitHub ↗'), item.path, 'btn ghost'));
     share.addEventListener('click', event => {
       if (!event.composedPath().includes(pick.menu)) pick.menu.open = false;
     });
@@ -3107,7 +3381,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
   function renderDetail() {
     const item = state.detail;
     const detailNav = element('div', 'detail-nav');
-    const back = withIcon(button('返回列表', () => {
+    const back = withIcon(button(t('返回列表', 'Back to list'), () => {
       toLibrary();
       const card = [...main.querySelectorAll('.card')].find(node => node.dataset.path === item.path);
       (card?.querySelector('.card-title') || shadow.getElementById('library-query'))?.focus({ preventScroll: true });
@@ -3115,7 +3389,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     detailNav.append(back);
     main.append(detailNav);
     if (item.pending) {
-      const pending = element('p', 'pending', '正在读取文件…');
+      const pending = element('p', 'pending', t('正在读取文件…', 'Loading files…'));
       pending.setAttribute('role', 'status');
       main.append(pending);
       return;
@@ -3123,7 +3397,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     if (item.error) {
       const error = element('p', 'notice', item.error);
       error.setAttribute('role', 'alert');
-      main.append(error, link('打开原始 Gist ↗', item.path));
+      main.append(error, link(t('打开原始 Gist ↗', 'Open original Gist ↗'), item.path));
       return;
     }
 
@@ -3131,8 +3405,8 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     const place = sequence.indexOf(item.path);
     if (place >= 0 && sequence.length > 1) {
       const adjacent = element('div', 'actions');
-      const previous = iconButton('left', '上一条 Gist', () => openDetail(sequence[place - 1]));
-      const next = iconButton('right', '下一条 Gist', () => openDetail(sequence[place + 1]));
+      const previous = iconButton('left', t('上一条 Gist', 'Previous Gist'), () => openDetail(sequence[place - 1]));
+      const next = iconButton('right', t('下一条 Gist', 'Next Gist'), () => openDetail(sequence[place + 1]));
       previous.disabled = place === 0;
       next.disabled = place + 1 === sequence.length;
       adjacent.append(previous, element('span', 'heading-meta', (place + 1) + ' / ' + sequence.length), next);
@@ -3144,35 +3418,36 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     const heading = element('div', 'detail-heading');
     heading.append(windowDots(), element('h1', '', titleOf(item)));
     const actions = element('div', 'actions');
-    if (item.editable) actions.append(withIcon(button('编辑', editGist), 'edit'));
-    const share = withIcon(button('分享', () => showShare(item, share, item.files[state.selection]), 'btn primary'), 'share');
+    if (item.editable) actions.append(withIcon(button(t('编辑', 'Edit'), editGist), 'edit'));
+    const share = withIcon(button(t('分享', 'Share'), () => showShare(item, share, item.files[state.selection]), 'btn primary'), 'share');
     const extra = [
-      link('原始 Gist ↗', item.path), link('Star 列表 ↗', item.path + '/stargazers'),
-      link('Fork 列表 ↗', item.path + '/forks'),
+      link(t('原始 Gist ↗', 'View on GitHub ↗'), item.path), link(t('Star 列表 ↗', 'Stargazers ↗'), item.path + '/stargazers'),
+      link(t('Fork 列表 ↗', 'Forks ↗'), item.path + '/forks'),
     ];
     const subscription = element('div', 'subscription');
     subscription.id = 'gist-subscription';
     if (item.actions.subscriptions) extra.push(subscription);
-    if (item.actions.desktop) extra.push(newExternalLink('在 GitHub Desktop 打开', item.actions.desktop));
-    if (item.editable && !item.isPublic) extra.push(button('转为公开', event => confirmAction({
-      title: '将 Gist 转为公开？',
-      message: '「' + titleOf(item) + '」将出现在公开列表和搜索结果中，公开后无法改回 Secret。',
-      label: '确认公开',
-      working: '正在公开 Gist…',
-      success: 'Gist 已公开',
+    if (item.actions.desktop) extra.push(newExternalLink(t('在 GitHub Desktop 打开', 'Open in GitHub Desktop'), item.actions.desktop));
+    if (item.editable && !item.isPublic) extra.push(button(t('转为公开', 'Make public'), event => confirmAction({
+      title: t('将 Gist 转为公开？', 'Make this Gist public?'),
+      message: () => translate(`「${textOf(titleOf(item))}」将出现在公开列表和搜索结果中，公开后无法改回 Secret。`,
+        `“${textOf(titleOf(item))}” will appear in public listings and search results. You cannot make it secret again.`),
+      label: t('确认公开', 'Confirm publication'),
+      working: t('正在公开 Gist…', 'Making Gist public…'),
+      success: t('Gist 已公开', 'Gist is now public'),
       action: () => publishGist(item),
       trigger: event.currentTarget.closest('details').querySelector('summary'),
     }), 'btn danger'));
-    if (item.actions.delete) extra.push(button('删除 Gist', event => confirmAction({
-      title: '永久删除 Gist？',
-      message: '「' + titleOf(item) + '」将从 GitHub Gist 永久删除。',
-      label: '确认删除',
-      working: '正在删除 Gist…',
-      success: 'Gist 已删除',
+    if (item.actions.delete) extra.push(button(t('删除 Gist', 'Delete Gist'), event => confirmAction({
+      title: t('永久删除 Gist？', 'Permanently delete this Gist?'),
+      message: () => translate(`「${textOf(titleOf(item))}」将从 GitHub Gist 永久删除。`, `“${textOf(titleOf(item))}” will be permanently deleted from GitHub Gist.`),
+      label: t('确认删除', 'Confirm deletion'),
+      working: t('正在删除 Gist…', 'Deleting Gist…'),
+      success: t('Gist 已删除', 'Gist deleted'),
       action: () => deleteGist(item),
       trigger: event.currentTarget.closest('details').querySelector('summary'),
     }), 'btn danger'));
-    actions.append(share, moreMenu('更多 Gist 操作', extra));
+    actions.append(share, moreMenu(t('更多 Gist 操作', 'More Gist actions'), extra));
     header.append(heading, actions);
 
     const bar = element('div', 'editor-head');
@@ -3191,27 +3466,28 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     for (const tag of item.tags) labels.append(element('span', 'tag-chip', '#' + tag));
     footer.append(labels);
     if (item.date) {
-      const date = element('time', 'heading-meta', '创建于 ' + formatDateTime(item.date));
+      const date = element('time', 'heading-meta', () => translate('创建于 ', 'Created ') + formatDateTime(item.date));
       date.dateTime = item.date;
+      attr(date, 'title', () => createdTooltip(item.date));
       footer.append(date);
     }
 
     const rail = element('div', 'action-rail');
     rail.setAttribute('role', 'group');
-    rail.setAttribute('aria-label', 'Gist 常用操作');
+    attr(rail, 'aria-label', t('Gist 常用操作', 'Gist actions'));
     if (item.actions.star) {
-      const star = withIcon(button(item.actions.isStarred ? '已收藏' : '收藏', () => toggleStar(item), 'btn ghost'), 'star');
+      const star = withIcon(button(item.actions.isStarred ? t('已收藏', 'Starred') : t('收藏', 'Star'), () => toggleStar(item), 'btn ghost'), 'star');
       star.setAttribute('aria-pressed', String(item.actions.isStarred));
       rail.append(star);
     }
     rail.append(
-      withIcon(link('下载 ZIP', item.actions.zip || item.path + '/archive/main.zip', 'btn ghost'), 'download'),
-      withIcon(link('修订记录', item.path + '/revisions', 'btn ghost'), 'history'),
+      withIcon(link(t('下载 ZIP', 'Download ZIP'), item.actions.zip || item.path + '/archive/main.zip', 'btn ghost'), 'download'),
+      withIcon(link(t('修订记录', 'Revisions'), item.path + '/revisions', 'btn ghost'), 'history'),
     );
     if (item.actions.fork) rail.append(withIcon(button('Fork', () => forkGist(item), 'btn ghost'), 'fork'));
     const comments = renderComments(item);
     if (comments) {
-      rail.append(withIcon(button(item.comments.length ? item.comments.length + ' 个评论' : '评论', () => {
+      rail.append(withIcon(button(item.comments.length ? commentCount(item.comments.length) : t('评论', 'Comments'), () => {
         comments.querySelector('h2').focus({ preventScroll: true });
         comments.scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
       }, 'btn ghost'), 'comment'));
@@ -3339,7 +3615,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     const url = new URL(value, location.origin);
     if (value && !url.username && !url.password && [location.origin, 'https://uploads.github.com',
       'https://github-production-user-asset-6210df.s3.amazonaws.com', 'https://github-cloud.s3.amazonaws.com'].includes(url.origin)) return url;
-    throw new Error('GitHub 未返回有效的附件上传地址。');
+    throw uiError(t('GitHub 未返回有效的附件上传地址。', 'GitHub did not return a valid upload URL.'));
   }
 
   async function uploadCommentAttachment(settings, file) {
@@ -3354,7 +3630,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     body.set('content_type', file.type);
     for (const [key, value] of Object.entries(settings.fields)) if (value) body.set(key, value);
     const response = await fetch(settings.policy, { method: 'POST', headers, body, redirect: 'error', signal: AbortSignal.timeout(20000) });
-    if (!response.ok) throw new Error('GitHub 拒绝了附件上传（HTTP ' + response.status + '）。');
+    if (!response.ok) throw uiError(t(`GitHub 拒绝了附件上传（HTTP ${response.status}）。`, `GitHub rejected the upload (HTTP ${response.status}).`));
     const policy = await response.json();
 
     const upload = new FormData();
@@ -3364,10 +3640,10 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     const uploaded = await fetch(githubUploadUrl(policy.upload_url), {
       method: 'POST', headers: policy.header, body: upload, redirect: 'error', signal: AbortSignal.timeout(120000),
     });
-    if (uploaded.status !== 204 && uploaded.status !== 201) throw new Error('附件上传失败（HTTP ' + uploaded.status + '）。');
+    if (uploaded.status !== 204 && uploaded.status !== 201) throw uiError(t(`附件上传失败（HTTP ${uploaded.status}）。`, `Upload failed (HTTP ${uploaded.status}).`));
     const asset = uploaded.status === 201 ? await uploaded.json() : null;
     const href = githubAttachmentUrl(asset?.href || policy.asset?.href);
-    if (!href) throw new Error('GitHub 未返回有效的附件地址。');
+    if (!href) throw uiError(t('GitHub 未返回有效的附件地址。', 'GitHub did not return a valid attachment URL.'));
 
     if (policy.asset_upload_url && policy.asset_upload_authenticity_token) {
       const complete = new FormData();
@@ -3379,7 +3655,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       const result = await fetch(githubUploadUrl(policy.asset_upload_url), {
         method: 'PUT', headers, body: complete, redirect: 'error', signal: AbortSignal.timeout(20000),
       });
-      if (!result.ok) throw new Error('GitHub 未确认附件上传（HTTP ' + result.status + '）。');
+      if (!result.ok) throw uiError(t(`GitHub 未确认附件上传（HTTP ${result.status}）。`, `GitHub did not confirm the upload (HTTP ${result.status}).`));
     }
     const label = file.name.replace(/[\[\]\\]/g, '\\$&');
     const image = file.type.startsWith('image/') || /\.(?:gif|jpe?g|png|svg|webp)$/i.test(file.name);
@@ -3390,10 +3666,10 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     const draft = state.commentDraft;
     const form = element('form', 'comment-form');
     const area = element('textarea');
-    area.placeholder = '发表评论，支持 Markdown';
-    area.setAttribute('aria-label', '评论内容');
+    attr(area, 'placeholder', t('发表评论，支持 Markdown', 'Write a comment using Markdown'));
+    attr(area, 'aria-label', t('评论内容', 'Comment body'));
     const controls = element('div', 'comment-controls');
-    const send = element('button', 'btn primary', '发表评论');
+    const send = element('button', 'btn primary', t('发表评论', 'Post comment'));
     send.type = 'submit';
     const settings = commentUploadSettings(item.actions.comment);
     const status = element('span', 'hint');
@@ -3402,13 +3678,13 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     picker.type = 'file';
     picker.multiple = true;
     picker.hidden = true;
-    const choose = button('添加附件', () => picker.click(), 'btn ghost');
+    const choose = button(t('添加附件', 'Add attachment'), () => picker.click(), 'btn ghost');
 
     function update() {
       if (area.value !== draft.body) area.value = draft.body;
       send.disabled = !draft.body.trim() || area.readOnly || draft.uploading;
       choose.disabled = area.readOnly || draft.uploading;
-      status.textContent = draft.status || '粘贴或拖入图片即可上传';
+      setText(status, draft.status || t('粘贴或拖入图片即可上传', 'Paste or drop images to upload'));
     }
 
     async function attach(files) {
@@ -3417,13 +3693,13 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       const start = area.selectionStart;
       const end = area.selectionEnd;
       draft.uploading = true;
-      draft.status = '正在上传附件…';
+      draft.status = t('正在上传附件…', 'Uploading attachments…');
       draft.update();
       const links = [];
       const errors = [];
       for (const file of files) {
         try { links.push(await uploadCommentAttachment(settings, file)); }
-        catch (error) { errors.push(error.message); }
+        catch (error) { errors.push(errorMessage(error)); }
       }
       const changed = draft.body !== original;
       let caret;
@@ -3436,8 +3712,9 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
         caret = before.length + added.length;
       }
       draft.uploading = false;
-      const success = links.length ? '已添加 ' + links.length + ' 个附件。' : '';
-      draft.status = errors.length ? success + errors.length + ' 个附件上传失败。' + errors[0] : success;
+      const success = links.length ? t(`已添加 ${links.length} 个附件。`, `Added ${links.length} ${links.length === 1 ? 'attachment' : 'attachments'}. `) : '';
+      const failed = t(errors.length + ' 个附件上传失败。', errors.length + ' failed to upload. ');
+      draft.status = errors.length ? () => textOf(success) + failed() + textOf(errors[0]) : success;
       draft.update();
       if (caret !== undefined && area.isConnected && shadow.activeElement === area) area.setSelectionRange(caret, caret);
     }
@@ -3475,16 +3752,16 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       event.preventDefault();
       if (!draft.body.trim() || state.actionPending || draft.uploading) return;
       area.readOnly = true;
-      send.textContent = '正在发表…';
+      setText(send, t('正在发表…', 'Posting…'));
       update();
       await runAction(item, item.actions.comment, {
         values: { 'comment[body]': draft.body },
-        message: '评论已发表',
+        message: t('评论已发表', 'Comment posted'),
         verify: next => next.comments && next.comments.length > item.comments.length,
       });
       if (form.isConnected) {
         area.readOnly = false;
-        send.textContent = '发表评论';
+        setText(send, t('发表评论', 'Post comment'));
         update();
       }
       shadow.getElementById('gist-comments')?.scrollIntoView();
@@ -3499,16 +3776,16 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     const section = element('section', 'surface-panel gist-comments');
     section.id = 'gist-comments';
     const heading = element('div', 'comment-heading');
-    const title = element('h2', '', item.comments.length + ' 个评论');
+    const title = element('h2', '', commentCount(item.comments.length));
     title.tabIndex = -1;
-    heading.append(title, link('GitHub 评论 ↗', item.path + '#comments', 'btn ghost'));
+    heading.append(title, link(t('GitHub 评论 ↗', 'GitHub comments ↗'), item.path + '#comments', 'btn ghost'));
     section.append(heading);
 
     for (const comment of item.comments) {
       const article = element('article', 'comment');
       const user = element('div', 'inline');
-      user.append(avatar(comment.avatar, comment.author), element('strong', '', comment.author));
-      if (comment.date) user.append(element('time', 'heading-meta', formatDateTime(comment.date)));
+      user.append(avatar(comment.avatar, comment.author || ''), element('strong', '', comment.author || t('GitHub 用户', 'GitHub user')));
+      if (comment.date) user.append(element('time', 'heading-meta', () => formatDateTime(comment.date)));
       if (comment.anchor) user.append(link('↗', item.path + '#' + comment.anchor, 'btn ghost'));
       article.append(user, trustedMarkup(comment.body, true));
       section.append(article);
@@ -3520,13 +3797,14 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
   function fileTabs(files, select) {
     const tabs = element('div', 'tabs');
     tabs.setAttribute('role', 'group');
-    tabs.setAttribute('aria-label', 'Gist 文件');
+    attr(tabs, 'aria-label', t('Gist 文件', 'Gist files'));
     for (const [index, file] of files.entries()) {
       const tab = button('', () => select(index), 'btn ghost tab');
       tab.append(element('span', 'tab-name'));
-      const name = file.name || '未命名文件';
-      setFileTabName(tab, name);
-      tab.title = name;
+      const name = file.name || t('未命名文件', 'Untitled file');
+      if (file.name) setFileTabName(tab, name);
+      else setText(tab.querySelector('.tab-name'), name);
+      attr(tab, 'title', name);
       tab.setAttribute('aria-pressed', String(index === state.selection));
       tabs.append(tab);
     }
@@ -3536,9 +3814,9 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
   async function copyContent(content) {
     try {
       await navigator.clipboard.writeText(content);
-      inform('已复制文件内容');
+      inform(t('已复制文件内容', 'File contents copied'));
     } catch {
-      inform('复制失败，可以选中文件内容手动复制。');
+      inform(t('复制失败，可以选中文件内容手动复制。', 'Copy failed. Select the file contents and copy them manually.'));
     }
   }
 
@@ -3555,7 +3833,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     const tools = element('div', 'editor-tools');
     const canPreview = file.markdown || (isMarkdown(file.name) && file.content !== undefined);
     if (canPreview) {
-      const markdown = button(state.markdownView ? '源码' : '预览', () => {
+      const markdown = button(state.markdownView ? t('源码', 'Source') : t('预览', 'Preview'), () => {
         state.markdownView = !state.markdownView;
         renderDetailFile(editor, item);
         bar.querySelector('.markdown-toggle').focus({ preventScroll: true });
@@ -3565,7 +3843,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     }
     if (file.raw) tools.append(link('Raw', file.raw, 'btn ghost'));
     if (!file.incomplete && file.content !== undefined) {
-      tools.append(button('复制', () => copyContent(file.content), 'btn ghost'));
+      tools.append(button(t('复制', 'Copy'), () => copyContent(file.content), 'btn ghost'));
     }
     tools.append(wordWrapButton(editor));
     syncWordWrap();
@@ -3575,10 +3853,11 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     const body = element('div', 'editor-body');
     if (canPreview && state.markdownView) body.append(file.markdown ? trustedMarkup(file.markdown) : markdownPreview(file.content));
     else body.append(sourceBlock(content, file.name, false, language));
-    if (file.incomplete || file.content === undefined) body.append(element('p', 'editor-notice', '当前仅显示 GitHub 网页返回的内容。Raw 可查看原文件。'));
+    if (file.incomplete || file.content === undefined) body.append(element('p', 'editor-notice', t('当前仅显示 GitHub 网页返回的内容。Raw 可查看原文件。', 'Only the content returned by GitHub is shown. Open Raw for the original file.')));
     const footer = element('div', 'editor-footer');
     footer.append(element('span', '', language.name),
-      element('span', '', (state.selection + 1) + ' / ' + item.files.length + ' 个文件'));
+      element('span', '', t(`${state.selection + 1} / ${item.files.length} 个文件`,
+        `${state.selection + 1} of ${item.files.length} ${item.files.length === 1 ? 'file' : 'files'}`)));
     body.append(footer);
     editor.append(body);
   }
@@ -3648,7 +3927,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     const control = element('input');
     control.id = id;
     control.value = value;
-    control.placeholder = placeholder;
+    attr(control, 'placeholder', placeholder);
     control.addEventListener('input', () => onChange(control.value));
     return control;
   }
@@ -3664,11 +3943,11 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       element('span', 'tab-stem', stem),
       element('span', 'tab-suffix', suffix),
     );
-    tab.setAttribute('aria-label', name);
+    attr(tab, 'aria-label', name);
   }
 
   function numberedFilename(number) {
-    return '代码 ' + number + '.txt';
+    return translate('代码 ', 'Snippet ') + number + '.txt';
   }
 
   function filenameForFormat(file, format, files) {
@@ -3694,7 +3973,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
 
   function checkFilename(name) {
     if (!name || /[\\/\r\n\0]/.test(name) || ['.', '..'].includes(name)) {
-      throw new Error('请输入有效的文件名，文件名不能包含斜杠。');
+      throw uiError(t('请输入有效的文件名，文件名不能包含斜杠。', 'Enter a valid filename without slashes.'));
     }
   }
 
@@ -3710,10 +3989,10 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       const edit = element('input', 'inline-filename');
       edit.type = 'text';
       edit.defaultValue = value();
-      edit.placeholder = placeholder;
+      attr(edit, 'placeholder', placeholder);
       edit.spellcheck = false;
       edit.autocomplete = 'off';
-      edit.setAttribute('aria-label', label);
+      attr(edit, 'aria-label', label);
       trigger.after(edit);
       trigger.hidden = true;
       let finished = false;
@@ -3728,7 +4007,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
         try {
           if (edit.value !== edit.defaultValue) commit(edit.value.trim());
         } catch (error) {
-          edit.setCustomValidity(error.message);
+          bind(edit, 'validity', errorMessage(error), message => edit.setCustomValidity(message));
           return false;
         }
         finish();
@@ -3742,7 +4021,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       });
       edit.addEventListener('compositionstart', () => { composing = true; });
       edit.addEventListener('compositionend', () => { composing = false; });
-      edit.addEventListener('input', () => edit.setCustomValidity(''));
+      edit.addEventListener('input', () => bind(edit, 'validity', '', message => edit.setCustomValidity(message)));
       edit.addEventListener('keydown', event => {
         if (composing || event.isComposing || !['Enter', 'Escape'].includes(event.key)) return;
         event.preventDefault();
@@ -3787,7 +4066,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     search.autocomplete = 'off';
     search.spellcheck = false;
     search.setAttribute('role', 'combobox');
-    search.setAttribute('aria-label', '编程语言');
+    attr(search, 'aria-label', t('编程语言', 'Languages'));
     search.setAttribute('aria-autocomplete', 'list');
     search.setAttribute('aria-expanded', 'false');
     const magnifier = icon('search');
@@ -3797,10 +4076,10 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     const list = element('div', 'format-list dropdown-list');
     list.id = 'gist-file-formats';
     list.setAttribute('role', 'listbox');
-    list.setAttribute('aria-label', '编程语言');
+    attr(list, 'aria-label', t('编程语言', 'Languages'));
     search.setAttribute('aria-controls', list.id);
     trigger.setAttribute('aria-controls', list.id);
-    const empty = element('div', 'format-empty', '没有匹配的语言');
+    const empty = element('div', 'format-empty', t('没有匹配的语言', 'No matching languages'));
     empty.setAttribute('role', 'status');
     popup.append(list, empty);
     field.append(trigger, search, magnifier, popup);
@@ -3814,7 +4093,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       const language = detectLanguage(file.name, file.content, selected);
       displayName = language.name;
       caption.textContent = displayName;
-      trigger.setAttribute('aria-label', '编程语言：' + displayName);
+      attr(trigger, 'aria-label', t('编程语言：' + displayName, 'Language: ' + displayName));
       if (popup.hidden && search.value !== displayName) search.value = displayName;
       return language;
     }
@@ -3851,10 +4130,9 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
 
     function showMatches() {
       const query = search.value.trim().toLowerCase().replace(/^\./, '');
-      matches = fileFormats.filter(({ name, extensions, filename }) => name.toLowerCase().includes(query) ||
+      matches = fileFormats.filter(({ name, extensions, filename }) => matchesLanguage(name, query) ||
         extensions.some(extension => extension.startsWith(query)) ||
-        filename?.toLowerCase().replace(/^\./, '').includes(query) ||
-        (name === 'Plain Text' && '纯文本'.includes(query)) || (name === 'Prompt' && '提示词'.includes(query)));
+        filename?.toLowerCase().replace(/^\./, '').includes(query));
       if (query) {
         const isExact = format => format.name.toLowerCase() === query || format.extension === query;
         matches.sort((a, b) => Number(isExact(b)) - Number(isExact(a)));
@@ -3876,7 +4154,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     function open(query = '') {
       if (!popup.hidden) return;
       search.value = query;
-      search.placeholder = displayName;
+      attr(search, 'placeholder', displayName);
       search.setAttribute('aria-expanded', 'true');
       trigger.setAttribute('aria-expanded', 'true');
       popup.hidden = false;
@@ -3923,16 +4201,16 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
 
   function tagEditor(draft) {
     const box = element('div', 'field');
-    const label = element('label', '', '标签');
+    const label = element('label', '', t('标签', 'Tags'));
     label.htmlFor = 'gist-tags';
     const entry = element('div', 'tag-entry');
     const control = element('input');
     control.id = label.htmlFor;
     control.type = 'text';
     control.value = draft.tagInput;
-    control.placeholder = '添加标签';
+    attr(control, 'placeholder', t('添加标签', 'Add tags'));
     control.autocomplete = 'off';
-    const help = '回车或逗号添加。例 #Java、#DateTime';
+    const help = t('回车或逗号添加。例 #Java、#DateTime', 'Press Enter or comma to add tags, e.g. #Java, #DateTime');
     const note = element('small', 'tag-note', help);
     note.id = 'gist-tags-note';
     control.setAttribute('aria-describedby', note.id);
@@ -3947,7 +4225,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
           renderTags();
           control.focus();
         }, 'tag-chip');
-        chip.setAttribute('aria-label', '移除标签 #' + tag);
+        attr(chip, 'aria-label', t('移除标签 #' + tag, 'Remove tag #' + tag));
         entry.insertBefore(chip, control);
       }
     }
@@ -3958,12 +4236,12 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
         draft.tagInput = control.value = '';
         note.removeAttribute('role');
         control.removeAttribute('aria-invalid');
-        note.textContent = help;
+        setText(note, help);
         renderTags();
       } catch (error) {
         note.setAttribute('role', 'alert');
         control.setAttribute('aria-invalid', 'true');
-        note.textContent = error.message;
+        setText(note, errorMessage(error));
       }
     }
 
@@ -4000,12 +4278,12 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     const titleButton = element('button', 'rename-title');
     const titleText = element('span');
     titleButton.type = 'button';
-    titleButton.title = '修改标题，移开鼠标或离开输入框确认';
+    attr(titleButton, 'title', t('修改标题，移开鼠标或离开输入框确认', 'Edit the title. Move the pointer away or leave the field to confirm.'));
     titleButton.setAttribute('aria-keyshortcuts', 'F2');
     titleButton.append(titleText, icon('edit'));
     heading.append(titleButton);
     titleGroup.append(windowDots(), heading);
-    header.append(titleGroup, element('span', 'pill', isNew ? '新建草稿' : '编辑草稿'));
+    header.append(titleGroup, element('span', 'pill', isNew ? t('新建草稿', 'New draft') : t('编辑草稿', 'Editing draft')));
     const form = element('form');
     form.noValidate = true;
     form.addEventListener('submit', event => {
@@ -4021,28 +4299,29 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
 
     function updateTitle(value) {
       draft.title = value;
-      titleText.textContent = value.trim() || (isNew ? '创建 Gist' : '编辑 Gist');
-      heading.setAttribute('aria-label', titleText.textContent);
-      titleButton.setAttribute('aria-label', '修改标题：' + titleText.textContent);
+      const title = value.trim() || (isNew ? t('创建 Gist', 'Create Gist') : t('编辑 Gist', 'Edit Gist'));
+      setText(titleText, title);
+      attr(heading, 'aria-label', title);
+      attr(titleButton, 'aria-label', () => translate('修改标题：', 'Edit title: ') + textOf(title));
     }
-    const titleInput = input('gist-title', draft.title, '留空时使用文件名', updateTitle);
+    const titleInput = input('gist-title', draft.title, t('留空时使用文件名', 'Uses the filename if blank'), updateTitle);
     updateTitle(draft.title);
     inlineRename(titleButton, {
-      label: '修改标题', value: () => draft.title, click: true,
-      placeholder: isNew ? '输入 Gist 标题' : '',
+      label: t('修改标题', 'Edit title'), value: () => draft.title, click: true,
+      placeholder: isNew ? t('输入 Gist 标题', 'Enter a Gist title') : '',
       commit: value => {
         titleInput.value = value;
         updateTitle(value);
       },
     });
     const fields = element('div', 'form-grid');
-    fields.append(field('标题', titleInput), tagEditor(draft));
+    fields.append(field(t('标题', 'Title'), titleInput), tagEditor(draft));
 
     const editor = element('div', 'editor');
     const bar = element('div', 'editor-head draft-toolbar');
     const tabs = element('div', 'tabs');
     tabs.setAttribute('role', 'group');
-    tabs.setAttribute('aria-label', 'Gist 文件');
+    attr(tabs, 'aria-label', t('Gist 文件', 'Gist files'));
     const tools = element('div', 'draft-tools');
     editor.append(header, bar);
     bar.append(tabs, tools);
@@ -4058,16 +4337,17 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
         wrapper.classList.toggle('active', active);
         tab.setAttribute('aria-pressed', String(active));
         setFileTabName(tab, file.name);
-        tab.title = file.name + '\n双击修改文件名，移开鼠标或离开输入框确认';
+        attr(tab, 'title', t(file.name + '\n双击修改文件名，移开鼠标或离开输入框确认',
+          file.name + '\nDouble-click to rename. Move the pointer away or leave the field to confirm.'));
         const remove = wrapper.querySelector('.draft-tab-remove');
-        if (remove) remove.setAttribute('aria-label', '删除文件 ' + file.name);
+        if (remove) attr(remove, 'aria-label', t('删除文件 ' + file.name, 'Delete file ' + file.name));
       });
     }
 
     function rename(file, name, format) {
       checkFilename(name);
       if (draft.files.some(other => other !== file && other.name.toLowerCase() === name.toLowerCase())) {
-        throw new Error('同一条 Gist 中的文件名不能重复。');
+        throw uiError(t('同一条 Gist 中的文件名不能重复。', 'Filenames must be unique within a Gist.'));
       }
       if (format) draftFileFormats.set(file, format);
       else if (fileExtension(name) !== fileExtension(file.name) ||
@@ -4109,9 +4389,9 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       if (draft.files.length === 1 || !finishInlineRenames(tabs)) return;
       if (file.content || file.originalName) {
         confirmAction({
-          title: '从草稿移除文件？',
-          message: '将从当前草稿移除「' + file.name + '」。',
-          label: '移除文件',
+          title: t('从草稿移除文件？', 'Remove file from draft?'),
+          message: t(`将从当前草稿移除「${file.name}」。`, `Remove “${file.name}” from this draft?`),
+          label: t('移除文件', 'Remove file'),
           action: () => removeDraftFile(file),
         });
       } else removeDraftFile(file);
@@ -4139,7 +4419,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
         tab.append(element('span', 'tab-name'));
         tab.setAttribute('aria-keyshortcuts', 'F2');
         renameActions.set(file, inlineRename(tab, {
-          label: '修改文件名', value: () => file.name, stem: true,
+          label: t('修改文件名', 'Rename file'), value: () => file.name, stem: true,
           commit: name => {
             if (name === file.name) return;
             if (splitFilename(name).suffix || /^\.[^.]/.test(name) || namedFileFormat(name)) rename(file, name);
@@ -4147,26 +4427,26 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
           },
         }));
         wrapper.append(tab);
-        if (draft.files.length > 1) wrapper.append(iconButton('close', '删除文件', () => removeFile(file), 'btn ghost icon draft-tab-remove'));
+        if (draft.files.length > 1) wrapper.append(iconButton('close', t('删除文件', 'Delete file'), () => removeFile(file), 'btn ghost icon draft-tab-remove'));
         return wrapper;
       });
-      const add = iconButton('plus', '新增文件', addFile, 'btn icon draft-tab-add');
+      const add = iconButton('plus', t('新增文件', 'Add file'), addFile, 'btn icon draft-tab-add');
       tabs.replaceChildren(...labels, add);
     }
 
     const controls = element('div', 'edit-controls');
     if (isNew) {
       const access = element('div', 'visibility-field');
-      const label = element('span', 'share-label', '可见范围');
+      const label = element('span', 'share-label', t('可见范围', 'Visibility'));
       const note = element('p', 'hint');
       note.id = 'gist-visibility-note';
       const visibility = element('div', 'draft-visibility');
       const describe = () => {
-        note.textContent = draft.isPublic ? '公开 Gist 可以被他人搜索和查看。' : 'Secret Gist 不会公开列出，但任何知道链接的人都可以访问。';
+        setText(note, draft.isPublic ? t('公开 Gist 可以被他人搜索和查看。', 'Anyone can find and view public Gists.') : t('Secret Gist 不会公开列出，但任何知道链接的人都可以访问。', 'Secret Gists are unlisted, but anyone with the link can view them.'));
       };
       visibility.setAttribute('role', 'radiogroup');
-      visibility.setAttribute('aria-label', '可见范围');
-      for (const [value, label] of [['public', '公开'], ['secret', 'Secret']]) {
+      attr(visibility, 'aria-label', t('可见范围', 'Visibility'));
+      for (const [value, label] of [['public', t('公开', 'Public')], ['secret', 'Secret']]) {
         const option = element('label', 'visibility-option');
         const radio = element('input');
         radio.type = 'radio';
@@ -4189,12 +4469,12 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     }
 
     const actions = element('div', 'actions');
-    const save = element('button', 'btn primary', state.saving ? '正在保存…' : (isNew ? '创建 Gist' : '保存修改'));
+    const save = element('button', 'btn primary', state.saving ? t('正在保存…', 'Saving…') : (isNew ? t('创建 Gist', 'Create Gist') : t('保存修改', 'Save changes')));
     save.type = 'submit';
-    actions.append(button('取消', cancelEdit), save);
+    actions.append(button(t('取消', 'Cancel'), cancelEdit), save);
     controls.append(actions);
     const settings = element('details', 'surface-panel draft-settings');
-    const summary = element('summary', 'disclosure', '标题和标签');
+    const summary = element('summary', 'disclosure', t('标题和标签', 'Title & tags'));
     summary.prepend(icon('right'));
     settings.open = state.draftSettingsOpen;
     settings.append(summary, fields);
@@ -4216,7 +4496,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
         rename(filenameForFormat(file, format, draft.files), format);
         return true;
       } catch (error) {
-        inform(error.message);
+        inform(errorMessage(error));
         return false;
       }
     });
@@ -4228,18 +4508,18 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     const area = element('textarea', 'editor-input');
     area.value = file.content ?? '';
     area.spellcheck = false;
-    area.placeholder = '在这里输入代码、Markdown 或提示词…';
-    area.setAttribute('aria-label', '文件内容');
+    attr(area, 'placeholder', t('在这里输入代码、Markdown 或提示词…', 'Enter code, Markdown or a prompt here…'));
+    attr(area, 'aria-label', t('文件内容', 'File contents'));
     const footer = element('div', 'editor-footer');
     const lines = element('span');
-    footer.append(element('span', '', '⌘ / Ctrl + Enter 保存'), lines);
+    footer.append(element('span', '', t('⌘ / Ctrl + Enter 保存', '⌘ / Ctrl + Enter to save')), lines);
     let composing = false;
     let gutterCount = 0;
     let highlightTimer;
     let previewOpen = false;
     const previewPane = element('div', 'edit-preview');
     previewPane.hidden = true;
-    const previewButton = button('预览', () => {
+    const previewButton = button(t('预览', 'Preview'), () => {
       previewOpen = !previewOpen;
       updatePreview();
       if (!previewOpen) area.focus({ preventScroll: true });
@@ -4248,12 +4528,12 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       const canPreview = isMarkdown(file.name);
       if (!canPreview) previewOpen = false;
       previewButton.hidden = !canPreview;
-      previewButton.textContent = previewOpen ? '源码' : '预览';
+      setText(previewButton, previewOpen ? t('源码', 'Source') : t('预览', 'Preview'));
       previewButton.setAttribute('aria-pressed', String(previewOpen));
       previewPane.hidden = !previewOpen;
       surface.hidden = previewOpen;
       if (previewOpen) previewPane.replaceChildren(area.value.trim() ? markdownPreview(area.value) :
-        element('p', 'rendered-md heading-meta', '输入 Markdown 内容后，预览将显示在这里。'));
+        element('p', 'rendered-md heading-meta', t('输入 Markdown 内容后，预览将显示在这里。', 'Enter Markdown to see a preview here.')));
     }
     function syncScroll() {
       if (surface.hidden) return;
@@ -4288,7 +4568,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       const content = area.value;
       let count = 1;
       for (let offset = content.indexOf('\n'); offset !== -1; offset = content.indexOf('\n', offset + 1)) count++;
-      lines.textContent = count + ' 行';
+      setText(lines, t(count + ' 行', count + (count === 1 ? ' line' : ' lines')));
       const numbered = count <= 2500;
       const wrappedNumbers = numbered && state.wordWrap;
       surface.classList.toggle('numbered', numbered);
@@ -4334,7 +4614,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     surface.append(gutter, highlight, area);
     body.append(surface, previewPane, footer);
     tools.replaceChildren(previewButton);
-    if (draft.path) tools.append(iconButton('edit', '修改文件名', startRename, 'btn ghost icon rename-file'));
+    if (draft.path) tools.append(iconButton('edit', t('修改文件名', 'Rename file'), startRename, 'btn ghost icon rename-file'));
     tools.append(picker.field, wordWrapButton(editor, () => {
       area.wrap = state.wordWrap ? 'soft' : 'off';
       updateEditor();
@@ -4355,9 +4635,9 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     const names = new Set();
     for (const file of result) {
       checkFilename(file.name);
-      if (names.has(file.name.toLowerCase())) throw new Error('同一条 Gist 中的文件名不能重复。');
+      if (names.has(file.name.toLowerCase())) throw uiError(t('同一条 Gist 中的文件名不能重复。', 'Filenames must be unique within a Gist.'));
       names.add(file.name.toLowerCase());
-      if (!file.originalName && !file.content?.length) throw new Error('请填写 ' + file.name + ' 的内容。');
+      if (!file.originalName && !file.content?.length) throw uiError(t(`请填写 ${file.name} 的内容。`, `Enter content for ${file.name}.`));
     }
     return result;
   }
@@ -4365,7 +4645,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
   function displaySaveError(message) {
     state.saveError = message;
     const box = shadow.getElementById('save-error');
-    box.textContent = message;
+    setText(box, message);
     box.hidden = false;
     box.focus();
   }
@@ -4381,7 +4661,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       const tags = [...typed.tags, ...draft.tags, ...readTags(draft.tagInput)];
       description = writeDescription({ title: typed.title || files[0].name, tags });
     } catch (error) {
-      displaySaveError(error.message);
+      displaySaveError(errorMessage(error));
       return;
     }
 
@@ -4394,14 +4674,14 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     } catch (error) {
       state.saving = false;
       render();
-      displaySaveError(error.message);
+      displaySaveError(errorMessage(error));
       return;
     }
     state.saving = false;
     invalidateLibrary();
     if (usingPublicSearch()) stopPublicSearch();
     await openDetail(path, { isPublic: draft.isPublic }, { selection: state.selection });
-    inform(draft.path ? '已保存到 GitHub Gist' : '已在 GitHub 创建 Gist');
+    inform(draft.path ? t('已保存到 GitHub Gist', 'Saved to GitHub Gist') : t('已在 GitHub 创建 Gist', 'Gist created on GitHub'));
     await loadLibrary();
   }
 
@@ -4420,21 +4700,26 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     if ((!state.open || content) && (destination === 'library' || destination === 'create')) openWorkspace(destination, content);
   }
 
-  if (intent !== null) {
-    currentUrl.searchParams.delete(legacyOpenParam);
-    if (launchHash) currentUrl.hash = '';
-    history.replaceState(history.state, '', currentUrl);
-    if (intent === 'create' && selectionToken) {
-      void Promise.resolve().then(() => platform.takeIntent(selectionToken)).catch(() => null).then(entry => {
-        openIntent(entry || 'create');
-        if (!entry && login) inform('选区已失效，请回到原网页重新创建。');
-      });
-    } else if (intent === 'library' || intent === 'create') openWorkspace(intent);
-    else if (intent === '1') openWorkspace();
-    else rememberWorkspaceEntry(null);
-  } else {
-    const entry = rememberedWorkspaceEntry();
-    if (entry) openWorkspace(entry);
-    else void Promise.resolve(platform.takeIntent()).then(openIntent).catch(() => {});
+  function start() {
+    if (intent !== null) {
+      currentUrl.searchParams.delete(legacyOpenParam);
+      if (launchHash) currentUrl.hash = '';
+      history.replaceState(history.state, '', currentUrl);
+      if (intent === 'create' && selectionToken) {
+        void Promise.resolve().then(() => platform.takeIntent(selectionToken)).catch(() => null).then(entry => {
+          openIntent(entry || 'create');
+          if (!entry && login) inform(t('选区已失效，请回到原网页重新创建。', 'The selection expired. Go back to the original page and create the Gist again.'));
+        });
+      } else if (intent === 'library' || intent === 'create') openWorkspace(intent);
+      else if (intent === '1') openWorkspace();
+      else rememberWorkspaceEntry(null);
+    } else {
+      const entry = rememberedWorkspaceEntry();
+      if (entry) openWorkspace(entry);
+      else void Promise.resolve(platform.takeIntent()).then(openIntent).catch(() => {});
+    }
   }
+
+  // A direct create intent needs the saved locale before choosing its first filename.
+  void preferences.ready.then(start);
 })();
