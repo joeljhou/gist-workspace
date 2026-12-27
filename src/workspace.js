@@ -1801,6 +1801,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     state.detailRequest++;
     detailController?.abort(new DOMException('Superseded', 'AbortError'));
     detailController = undefined;
+    stopDetailRaws();
   }
 
   function freezeWorkspace() {
@@ -3832,7 +3833,28 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       wanted.gistId === actual.gistId && wanted.filename === actual.filename);
   }
 
-  async function readPublicFile(file, signal) {
+  const rawReadTimeout = 18000;
+  const rawRetryTimeout = 25000;
+  const rawPrefetchBudget = 8;
+  const rawConcurrency = 2;
+  let detailRawSession = null;
+
+  function previewPublicFile(file) {
+    return {
+      ...file,
+      content: typeof file.content === 'string' && !file.incomplete ? file.content : (file.visibleCode || ''),
+      incomplete: !(typeof file.content === 'string' && !file.incomplete),
+      rawError: null,
+      rawPending: false,
+      rawQueued: false,
+    };
+  }
+
+  function stopDetailRaws() {
+    detailRawSession = null;
+  }
+
+  async function readPublicFile(file, signal, { retry = false, rank = priority.interaction } = {}) {
     try {
       const content = await scheduleRead(async transport => {
         const result = await fetch(sameSite(file.raw), {
@@ -3841,12 +3863,149 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
         checkResponse(result);
         if (!expectedRawResponse(result, file)) throw uiError(t(...listing.unexpected));
         return result.text();
-      }, { signal, timeout: 8000 });
-      return { ...file, content };
+      }, {
+        signal, rank, timeout: retry ? rawRetryTimeout : rawReadTimeout,
+        key: [login, reads.generation, 'raw', file.raw || file.name].join('|'),
+      });
+      return { ...file, content, incomplete: false, rawError: null, rawPending: false };
     } catch (error) {
       if (signal.aborted || reads.frozen) throw error;
-      return { ...file, content: file.visibleCode, incomplete: true };
+      return {
+        ...file, content: file.visibleCode || file.content || '', incomplete: true,
+        rawError: errorMessage(error), rawPending: false,
+      };
     }
+  }
+
+  function remainingRawCount(item) {
+    if (!item?.files || item.editable || !detailRawSession?.prefetchStarted || detailRawSession.loadAll) return 0;
+    return item.files.filter(file => file.raw && file.incomplete && !file.rawPending && !file.rawQueued).length;
+  }
+
+  function settleRawJob(job, error) {
+    if (job.settled) return;
+    job.settled = true;
+    if (error) job.reject(error);
+    else job.resolve();
+  }
+
+  function pumpDetailRaws(session) {
+    if (!session || detailRawSession !== session || session.signal.aborted) return;
+    session.queue.sort((left, right) => left.priority - right.priority || left.index - right.index);
+    while (session.active < rawConcurrency && session.queue.length) {
+      const job = session.queue.shift();
+      const file = state.detail?.files?.[job.index];
+      if (!file || state.detailRequest !== session.requestId) {
+        settleRawJob(job);
+        continue;
+      }
+      file.rawQueued = false;
+      file.rawPending = true;
+      session.active++;
+      session.inflight.set(job.index, job);
+      void readPublicFile(file, session.signal, {
+        retry: job.retry,
+        rank: job.priority <= 0 ? priority.interaction : priority.background,
+      }).then(result => {
+        if (detailRawSession !== session || state.detailRequest !== session.requestId || state.detail?.path !== session.path) return;
+        state.detail.files[job.index] = { ...state.detail.files[job.index], ...result, rawQueued: false };
+        rememberDetail(state.detail);
+        if (state.open && state.view === 'detail') paintDetail({ preserve: true });
+      }).catch(error => {
+        if (error?.name !== 'AbortError' && !session.signal.aborted) settleRawJob(job, error);
+      }).finally(() => {
+        session.active--;
+        session.inflight.delete(job.index);
+        settleRawJob(job);
+        pumpDetailRaws(session);
+      });
+    }
+  }
+
+  function enqueueDetailRaw(session, index, { priority = 2, retry = false, force = false } = {}) {
+    if (!session || session.signal.aborted) return Promise.resolve();
+    const file = state.detail?.files?.[index];
+    if (!file?.raw) return Promise.resolve();
+    if (!force && !retry && !file.incomplete && file.content !== undefined && !file.rawPending) return Promise.resolve();
+    const existing = session.inflight.get(index) || session.queue.find(job => job.index === index);
+    if (existing) {
+      existing.priority = Math.min(existing.priority, priority);
+      existing.retry = existing.retry || retry;
+      pumpDetailRaws(session);
+      return existing.promise;
+    }
+    let resolve, reject;
+    const promise = new Promise((done, fail) => { resolve = done; reject = fail; });
+    promise.catch(() => {});
+    const job = { index, priority, retry, promise, resolve, reject, settled: false };
+    file.rawQueued = true;
+    file.rawPending = true;
+    if (force || retry) file.incomplete = true;
+    session.queue.push(job);
+    pumpDetailRaws(session);
+    return promise;
+  }
+
+  function adjacentRawOrder(length, origin) {
+    const order = [];
+    for (let distance = 1; distance < length; distance++) {
+      if (origin + distance < length) order.push(origin + distance);
+      if (origin - distance >= 0) order.push(origin - distance);
+    }
+    return order;
+  }
+
+  function prefetchDetailRaws(session, { all = false } = {}) {
+    if (!session || state.detail?.path !== session.path) return;
+    const files = state.detail.files;
+    const pending = adjacentRawOrder(files.length, state.selection)
+      .filter(index => files[index].raw && files[index].incomplete && !files[index].rawPending && !files[index].rawQueued);
+    const budget = all || session.loadAll ? pending.length : Math.max(0, rawPrefetchBudget - session.prefetched);
+    for (const index of pending.slice(0, budget)) {
+      session.prefetched++;
+      void enqueueDetailRaw(session, index, { priority: 2 });
+    }
+    session.loadAll = session.loadAll || all;
+    session.prefetchStarted = true;
+    paintDetail({ preserve: true });
+  }
+
+  async function startOtherDetailRaws(path, signal, requestId) {
+    stopDetailRaws();
+    const session = {
+      path, signal, requestId, active: 0, queue: [], inflight: new Map(),
+      prefetched: 0, loadAll: false, prefetchStarted: false,
+    };
+    detailRawSession = session;
+    signal.addEventListener('abort', () => {
+      if (detailRawSession === session) stopDetailRaws();
+      for (const job of [...session.queue, ...session.inflight.values()]) settleRawJob(job);
+      session.queue.length = 0;
+    }, { once: true });
+    await enqueueDetailRaw(session, state.selection, { priority: 0, force: true });
+    if (signal.aborted || state.detailRequest !== requestId) return;
+    prefetchDetailRaws(session);
+  }
+
+  function promoteDetailRaw(item, index) {
+    if (!detailRawSession || item.editable || detailRawSession.path !== item.path) return;
+    void enqueueDetailRaw(detailRawSession, index, { priority: 0 });
+  }
+
+  function retryDetailRaw(item, index) {
+    if (!detailRawSession || detailRawSession.path !== item.path) return;
+    const file = item.files[index];
+    if (file) {
+      file.incomplete = true;
+      file.rawError = null;
+    }
+    void enqueueDetailRaw(detailRawSession, index, { priority: 0, retry: true });
+    paintDetail({ preserve: true });
+  }
+
+  function loadRemainingDetailRaws(item) {
+    if (!detailRawSession || detailRawSession.path !== item.path) return;
+    prefetchDetailRaws(detailRawSession, { all: true });
   }
 
   function currentComments(doc) {
@@ -4176,7 +4335,14 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       if (settledPage && !state.detail?.displayReady) {
         if (!editable) {
           const publicFiles = nativePageFiles(settledPage.doc);
-          const files = await Promise.all(publicFiles.map(file => readPublicFile(file, signal)));
+          const cachedFiles = new Map((state.detail?.files || []).map(file => [file.name, file]));
+          const files = publicFiles.map(file => {
+            const cached = cachedFiles.get(file.name);
+            if (cached && !cached.incomplete && typeof cached.content === 'string') {
+              return { ...file, content: cached.content, incomplete: false, rawPending: false };
+            }
+            return previewPublicFile(file);
+          });
           if (!current()) return;
           page = settledPage;
           const detailsDescription = settledPage.doc.querySelector('.gist-content [itemprop="about"], .gist-content .gist-description, .gist-description');
@@ -4186,6 +4352,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
           const header = settledPage.doc.querySelector('.gisthead') || settledPage.doc.querySelector('main') || settledPage.doc;
           const viewerLogin = commentDraftKey(settledPage.url.pathname) === commentDraftKey(path)
             ? normalizeLogin(settledPage.doc.querySelector('meta[name="user-login"]')?.content) : '';
+          const userSelected = Boolean(state.detail?.userSelected);
           state.detail = {
             ...summary, path, owner, editable, viewerLogin, files,
             date: item?.date || header.querySelector('relative-time')?.getAttribute('datetime'),
@@ -4193,11 +4360,14 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
             isPublic: !secretLabel(header),
             actions: articleActions(settledPage.doc, path, owner),
             comments: currentComments(settledPage.doc),
-            displayReady: true, openInEditor: edit,
+            displayReady: true, openInEditor: edit, userSelected,
           };
-          applyHashSelection(files, hash, false);
+          applyHashSelection(files, hash, userSelected);
           if (state.selection >= files.length) state.selection = 0;
           void readSubscription(state.detail, signal);
+          paintDetail({ preserve: Boolean(cached) });
+          await startOtherDetailRaws(path, signal, requestId);
+          if (!current()) return;
         } else {
           showDisplay(settledPage);
         }
@@ -4614,6 +4784,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       state.selection = index;
       state.markdownView = false;
       renderDetailFile(editor, item);
+      promoteDetailRaw(item, index);
     }));
     editor.append(header, bar);
     const footer = element('div', 'detail-foot');
@@ -4665,6 +4836,10 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     }
     if (comments) main.append(comments);
     if (item.displayReady) updateSubscription(item);
+    const remaining = remainingRawCount(item);
+    if (remaining) {
+      main.append(button(t(...listing.loadFiles(remaining)), () => loadRemainingDetailRaws(item), 'btn load-remaining-files'));
+    }
     renderDetailFile(editor, item);
   }
 
@@ -5234,7 +5409,13 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     const body = element('div', 'editor-body');
     if (canPreview && state.markdownView) body.append(file.markdown ? trustedMarkup(file.markdown) : markdownPreview(file.content));
     else body.append(sourceBlock(content, file.name, false, language));
-    if (file.incomplete || file.content === undefined) body.append(element('p', 'editor-notice', t('当前仅显示 GitHub 网页返回的内容。Raw 可查看原文件。', 'Only the content returned by GitHub is shown. Open Raw for the original file.')));
+    if (file.rawError) {
+      const notice = element('p', 'editor-notice', t(...listing.rawFailed));
+      notice.setAttribute('role', 'alert');
+      body.append(notice, button(t(...listing.retry), () => retryDetailRaw(item, state.selection), 'btn retry-raw'));
+    } else if (file.incomplete || file.content === undefined) {
+      body.append(element('p', 'editor-notice', t('当前仅显示 GitHub 网页返回的内容。Raw 可查看原文件。', 'Only the content returned by GitHub is shown. Open Raw for the original file.')));
+    }
     const footer = element('div', 'editor-footer');
     footer.append(element('span', '', language.name),
       element('span', '', t(`${state.selection + 1} / ${item.files.length} 个文件`,

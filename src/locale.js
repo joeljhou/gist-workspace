@@ -33,6 +33,8 @@
     displayPending: ['正在读取操作和评论…', 'Loading actions and comments…'],
     displayFailed: ['操作和评论未能加载。', 'Actions and comments could not be loaded.'],
     editFailed: ['编辑源未能加载，当前仅显示网页预览。', 'The edit source could not be loaded. Showing the page preview only.'],
+    rawFailed: ['这个文件的 Raw 未能加载。', 'Raw content for this file could not be loaded.'],
+    loadFiles: count => [`加载其余 ${count} 个文件`, `Load ${count} remaining files`],
     resume: ['继续加载', 'Resume loading'],
     progress(pending, failed) {
       return [

@@ -582,7 +582,7 @@ async function checkRawLoginFile({ page, serve, open, card }) {
   await page.getByRole('button', { name: '我的收藏', exact: true }).click();
   await card(path).locator('.card-title').click();
   await page.locator('.detail-editor').waitFor();
-  assert.match(await page.locator('.detail-source').textContent(), /RAW_LOGIN_FILE/);
+  await page.locator('.detail-source').filter({ hasText: 'RAW_LOGIN_FILE' }).waitFor();
   assert.equal(await page.locator('.editor-notice').count(), 0);
 }
 
@@ -596,7 +596,7 @@ async function checkRawSessionOwner({ page, serve, open, card }) {
   await page.getByRole('button', { name: '我的收藏', exact: true }).click();
   await card(path).locator('.card-title').click();
   await page.locator('.detail-editor').waitFor();
-  assert.match(await page.locator('.detail-source').textContent(), /RAW_SESSION_OWNER/);
+  await page.locator('.detail-source').filter({ hasText: 'RAW_SESSION_OWNER' }).waitFor();
   assert.equal(await page.locator('.editor-notice').count(), 0);
 }
 

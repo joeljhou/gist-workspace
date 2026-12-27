@@ -261,6 +261,153 @@ async function checkCacheTtl({ page, serve, hold, open, card }) {
   assert.equal(await page.locator('.detail-source').count(), 0, 'Expired detail cache must not paint');
 }
 
+function rawCalls(calls, path) {
+  return calls.filter(call => call.path.startsWith(path + '/raw/'));
+}
+
+async function openOther({ page, serve, open, path, count }) {
+  serve(profile, row(profile + '/aaaaa', 1));
+  serve(profile + '/starred', row(path, count, 'f0.js'));
+  await open();
+  await page.getByRole('button', { name: '我的收藏', exact: true }).click();
+  await page.locator(`.card[data-path="${path}"] .card-title`).click();
+}
+
+async function checkOtherRawPriority({ page, serve, hold, open, calls }) {
+  const path = '/other/c0ffee12';
+  const names = Array.from({ length: 12 }, (_, index) => 'f' + index + '.js');
+  serve(path, files(path, ...names.map(name => [name, 'VISIBLE_' + name])) + commentForm(path));
+  const releases = new Map(names.map(name => [name, hold(path + '/raw/' + name)]));
+  await openOther({ page, serve, open, path, count: 12 });
+  await page.locator('.detail-editor').waitFor();
+  assert.match(await page.locator('.detail-source').textContent(), /VISIBLE_f0\.js/);
+  await page.waitForTimeout(150);
+  assert.deepEqual(rawCalls(calls, path).map(call => call.path), [path + '/raw/f0.js']);
+  releases.get('f0.js')({ contentType: 'text/plain', body: 'RAW_f0' });
+  releases.delete('f0.js');
+  await page.locator('.detail-source').filter({ hasText: 'RAW_f0' }).waitFor();
+  await page.waitForTimeout(150);
+  const started = rawCalls(calls, path).map(call => call.path);
+  assert(started.length <= 3, 'Prefetch must stay within current file plus two background raws');
+  assert(started.includes(path + '/raw/f1.js'), 'Adjacent file must be prefetched after the current file');
+  let released = 1;
+  const releaseNext = () => {
+    for (const name of names) {
+      if (rawCalls(calls, path).some(call => call.path === path + '/raw/' + name) && releases.has(name)) {
+        releases.get(name)({ contentType: 'text/plain', body: 'RAW_' + name });
+        releases.delete(name);
+        released++;
+        return true;
+      }
+    }
+    return false;
+  };
+  const deadline = Date.now() + 5000;
+  while (released < 9 && Date.now() < deadline) {
+    const inflight = rawCalls(calls, path).filter(call => releases.has(call.path.slice(path.length + 5))).length;
+    assert(inflight <= 2, 'Raw prefetch concurrency exceeded 2: ' + inflight);
+    if (!releaseNext()) await page.waitForTimeout(50);
+  }
+  assert.equal(released, 9, 'Current file plus eight adjacent files must load before the budget pause');
+  await page.locator('.load-remaining-files').waitFor();
+  assert.match(await page.locator('.load-remaining-files').textContent(), /3/);
+  const beforeSwitch = rawCalls(calls, path).length;
+  await page.getByRole('button', { name: 'f0.js', exact: true }).click();
+  await page.waitForTimeout(100);
+  assert.equal(rawCalls(calls, path).length, beforeSwitch, 'Loaded files must switch without another raw request');
+  await page.getByRole('button', { name: 'f11.js', exact: true }).click();
+  await page.waitForTimeout(150);
+  assert(rawCalls(calls, path).some(call => call.path === path + '/raw/f11.js'), 'Unloaded tab must promote that file raw');
+  await page.locator('.load-remaining-files').click();
+  for (const name of names) {
+    if (releases.has(name)) releases.get(name)({ contentType: 'text/plain', body: 'RAW_' + name });
+  }
+  await page.locator('.detail-source').filter({ hasText: 'RAW_f11.js' }).waitFor();
+}
+
+async function checkOtherRawFiftyTwo({ page, serve, hold, open, calls }) {
+  const path = '/other/c0ffee52';
+  const names = Array.from({ length: 52 }, (_, index) => 'g' + index + '.js');
+  serve(path, files(path, ...names.map(name => [name, 'VISIBLE_' + name])));
+  const releases = names.map(name => hold(path + '/raw/' + name));
+  await openOther({ page, serve, open, path, count: 52 });
+  await page.locator('.detail-editor').waitFor();
+  await page.waitForTimeout(200);
+  assert.equal(rawCalls(calls, path).length, 1, 'Opening a 52-file Gist must start with one raw request');
+  releases[0]({ contentType: 'text/plain', body: 'RAW_g0' });
+  await page.waitForTimeout(200);
+  assert(rawCalls(calls, path).length <= 3, '52-file prefetch must not exceed two background raws');
+  const released = new Set([0]);
+  const deadline = Date.now() + 8000;
+  while (released.size < 9 && Date.now() < deadline) {
+    const inflight = rawCalls(calls, path).filter(call => !released.has(Number(call.path.match(/g(\d+)\.js$/)[1]))).length;
+    assert(inflight <= 2, '52-file raw concurrency exceeded 2: ' + inflight);
+    let progressed = false;
+    for (const call of rawCalls(calls, path)) {
+      const index = Number(call.path.match(/g(\d+)\.js$/)[1]);
+      if (!released.has(index)) {
+        releases[index]({ contentType: 'text/plain', body: 'RAW_g' + index });
+        released.add(index);
+        progressed = true;
+      }
+    }
+    if (!progressed) await page.waitForTimeout(50);
+  }
+  assert.equal(released.size, 9);
+  await page.locator('.load-remaining-files').waitFor();
+  assert.match(await page.locator('.load-remaining-files').textContent(), /43/);
+  releases.forEach((release, index) => {
+    if (!released.has(index)) release({ contentType: 'text/plain', body: 'RAW_g' + index });
+  });
+}
+
+async function checkOtherRawHash({ page, serve, hold, open, calls, mount }) {
+  const path = '/other/c0ffeeaa';
+  serve(profile, row(profile + '/aaaaa', 1));
+  serve(path, files(path, ['a.js', 'VISIBLE_A'], ['b.js', 'VISIBLE_B'], ['c.js', 'VISIBLE_C']));
+  hold(path + '/raw/a.js');
+  const releaseB = hold(path + '/raw/b.js');
+  hold(path + '/raw/c.js');
+  await page.goto(origin + path + '#file-b.js');
+  if (mount) await mount(page);
+  await open();
+  await page.locator('.detail-editor').waitFor();
+  await page.waitForTimeout(150);
+  assert.deepEqual(rawCalls(calls, path).map(call => call.path), [path + '/raw/b.js']);
+  releaseB({ contentType: 'text/plain', body: 'RAW_B' });
+  await page.locator('.detail-source').filter({ hasText: 'RAW_B' }).waitFor();
+}
+
+async function checkOtherRawRetry({ page, serve, open, calls }) {
+  const path = '/other/c0ffeeff';
+  serve(path, files(path, ['main.js', 'VISIBLE_MAIN'], ['next.js', 'VISIBLE_NEXT']));
+  serve(path + '/raw/main.js', 503);
+  serve(path + '/raw/next.js', { contentType: 'text/plain', body: 'RAW_NEXT' });
+  await openOther({ page, serve, open, path, count: 2 });
+  await page.locator('.retry-raw').waitFor();
+  assert.match(await page.locator('.detail-source').textContent(), /VISIBLE_MAIN/);
+  serve(path + '/raw/main.js', { contentType: 'text/plain', body: 'RAW_MAIN' });
+  await page.locator('.retry-raw').click();
+  await page.locator('.detail-source').filter({ hasText: 'RAW_MAIN' }).waitFor();
+  assert.equal(await page.locator('.retry-raw').count(), 0);
+  assert(calls.filter(call => call.path === path + '/raw/main.js').length >= 2);
+}
+
+async function checkOtherRawAbort({ page, serve, hold, open, calls }) {
+  const path = '/other/c0ffeeab';
+  const names = ['a.js', 'b.js', 'c.js'];
+  serve(path, files(path, ...names.map(name => [name, 'VISIBLE_' + name])));
+  const releases = names.map(name => hold(path + '/raw/' + name));
+  await openOther({ page, serve, open, path, count: 3 });
+  await page.locator('.detail-editor').waitFor();
+  await page.locator('.back').click();
+  const before = rawCalls(calls, path).length;
+  releases.forEach(release => release({ contentType: 'text/plain', body: 'LATE_RAW' }));
+  await page.waitForTimeout(200);
+  assert.equal(await page.locator('.detail-editor').count(), 0);
+  assert(rawCalls(calls, path).length <= before + 2, 'Leaving detail must stop queued raw requests');
+}
+
 async function checkCacheFreeze({ page, serve, hold, open, card }) {
   const path = profile + '/c0ffee';
   serve(profile, row(path, 1, 'secret.js'));
@@ -284,7 +431,9 @@ module.exports = async function checkDetailPerf(browser, mount) {
     checkEditFirst, checkDisplayFailure, checkEditFailure, checkDetailCache,
     checkCacheLimits, checkCacheBytes, checkCacheAbort, checkHashKeepsTab,
     checkCommentDraftOnDisplay, checkCacheTtl, checkCacheFreeze,
+    checkOtherRawPriority, checkOtherRawFiftyTwo, checkOtherRawHash,
+    checkOtherRawRetry, checkOtherRawAbort,
   ];
   for (const check of checks) await fixture(browser, mount, check);
-  console.log('PASS detail-perf: P1-1 segmented detail and memory cache');
+  console.log('PASS detail-perf: P1-1 segmented detail and P1-2 raw concurrency');
 };

@@ -168,7 +168,7 @@ module.exports = async function checkCommentRaces(browser, mount) {
     delays.set(raw, new Promise(resolve => { releaseRaw = resolve; }));
     const failedRaw = page.waitForEvent('requestfailed', request => request.url() === origin + raw);
     await Promise.all([page.waitForRequest(origin + raw), open()]);
-    assert.equal(await form.count(), 0);
+    await page.locator('.detail-editor').waitFor();
     await close();
     assert.match((await failedRaw).failure().errorText, /ABORTED/);
     releaseRaw(200);
