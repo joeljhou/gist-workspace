@@ -1136,7 +1136,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
   }
 
   function publicLabel(isPublic) {
-    return isPublic ? t('公开', 'Public') : t('私密', 'Secret');
+    return isPublic ? t('公开', 'Public') : 'Secret';
   }
 
   const workspaceName = t('Gist 工作台', 'Gist Workspace');
@@ -2008,7 +2008,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     clear.id = 'library-query-clear';
     search.append(clear);
     const visibility = remote ? null : libraryFilterMenu('library-visibility', t('类型', 'Type'), [
-      ['all', t('全部', 'All')], ['public', t('公开', 'Public')], ['secret', t('私密', 'Secret')],
+      ['all', t('全部', 'All')], ['public', t('公开', 'Public')], ['secret', 'Secret'],
     ], state.visibility, value => {
       state.visibility = value;
       state.page = 1;
@@ -3376,7 +3376,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     value.append(field, copy);
     choices.append(pick.menu, value, status);
     share.append(heading, element('p', 'heading-meta', titleOf(item)), choices);
-    if (!item.isPublic) share.append(element('p', 'notice', t('私密 Gist 未公开列出，但任何知道链接的人都可以访问。', 'Secret Gists are unlisted, but anyone with the link can view them.')));
+    if (!item.isPublic) share.append(element('p', 'notice', t('Secret Gist 未公开列出，但任何知道链接的人都可以访问。', 'Secret Gists are unlisted, but anyone with the link can view them.')));
     share.append(link(t('在 GitHub 打开 ↗', 'Open on GitHub ↗'), item.path, 'btn ghost'));
     share.addEventListener('click', event => {
       if (!event.composedPath().includes(pick.menu)) pick.menu.open = false;
@@ -3441,7 +3441,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     if (item.actions.desktop) extra.push(newExternalLink(t('在 GitHub Desktop 打开', 'Open in GitHub Desktop'), item.actions.desktop));
     if (item.editable && !item.isPublic) extra.push(button(t('转为公开', 'Make public'), event => confirmAction({
       title: t('将 Gist 转为公开？', 'Make this Gist public?'),
-      message: () => translate(`「${textOf(titleOf(item))}」将出现在公开列表和搜索结果中，公开后无法改回私密。`,
+      message: () => translate(`「${textOf(titleOf(item))}」将出现在公开列表和搜索结果中，公开后无法改回 Secret。`,
         `“${textOf(titleOf(item))}” will appear in public listings and search results. You cannot make it secret again.`),
       label: t('确认公开', 'Confirm publication'),
       working: t('正在公开 Gist…', 'Making Gist public…'),
@@ -4532,11 +4532,11 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       note.id = 'gist-visibility-note';
       const visibility = element('div', 'draft-visibility');
       const describe = () => {
-        setText(note, draft.isPublic ? t('公开 Gist 可以被他人搜索和查看。', 'Anyone can find and view public Gists.') : t('私密 Gist 不会公开列出，但任何知道链接的人都可以访问。', 'Secret Gists are unlisted, but anyone with the link can view them.'));
+        setText(note, draft.isPublic ? t('公开 Gist 可以被他人搜索和查看。', 'Anyone can find and view public Gists.') : t('Secret Gist 不会公开列出，但任何知道链接的人都可以访问。', 'Secret Gists are unlisted, but anyone with the link can view them.'));
       };
       visibility.setAttribute('role', 'radiogroup');
       attr(visibility, 'aria-label', t('可见范围', 'Visibility'));
-      for (const [value, label] of [['public', t('公开', 'Public')], ['secret', t('私密', 'Secret')]]) {
+      for (const [value, label] of [['public', t('公开', 'Public')], ['secret', 'Secret']]) {
         const option = element('label', 'visibility-option');
         const radio = element('input');
         radio.type = 'radio';

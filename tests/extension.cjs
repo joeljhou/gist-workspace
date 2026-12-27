@@ -609,7 +609,7 @@ async function checkSelectionMenu(browser, worker, existingDraft) {
   assert.equal(await textbox(fromPage).inputValue(), selectionSample, 'Source whitespace and Unicode must survive browser normalization');
   assert.equal(await textbox(fromPage).evaluate(node => node.getRootNode().activeElement === node), true);
   assert.equal(fromPage.url(), 'https://gist.github.com/');
-  await fromPage.getByRole('radio', { name: '私密', exact: true }).check();
+  await fromPage.getByRole('radio', { name: 'Secret', exact: true }).check();
   await textbox(fromPage).fill(selectionSample + '// edited');
   assert.equal(await textbox(fromPage).inputValue(), selectionSample + '// edited');
 

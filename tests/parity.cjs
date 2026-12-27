@@ -336,7 +336,7 @@ async function run(mode) {
     await wrap.click();
     await shellTab.click();
     assert.equal(await wrap.getAttribute('aria-pressed'), 'false');
-    await page.getByRole('radio', { name: '私密', exact: true }).check();
+    await page.getByRole('radio', { name: 'Secret', exact: true }).check();
     await page.getByRole('button', { name: '创建 Gist', exact: true }).click();
     await page.locator('.detail-source').waitFor();
     assert.equal(isSecret, true);
