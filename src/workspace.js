@@ -71,8 +71,8 @@
   };
   const searchSorts = {
     best: [t('最佳匹配', 'Best match'), '', ''],
-    'stars-desc': [t('星标最多', 'Most stars'), 'stars', 'desc'],
-    'stars-asc': [t('星标最少', 'Fewest stars'), 'stars', 'asc'],
+    'stars-desc': [t('收藏最多', 'Most stars'), 'stars', 'desc'],
+    'stars-asc': [t('收藏最少', 'Fewest stars'), 'stars', 'asc'],
     'forks-desc': [t('Fork 最多', 'Most forks'), 'forks', 'desc'],
     'forks-asc': [t('Fork 最少', 'Fewest forks'), 'forks', 'asc'],
     'updated-desc': [t('最近更新', 'Recently updated'), 'updated', 'desc'],
@@ -275,7 +275,7 @@
         sameSite(form.getAttribute('action')).pathname !== (path || '/') ||
         !form.querySelector('[name="authenticity_token"]') ||
         !form.querySelector('textarea.js-blob-contents')) {
-      throw uiError(t('GitHub 的编辑表单不可用，请打开原始 Gist 查看。', 'The GitHub edit form is unavailable. Open the original Gist to check it.'));
+      throw uiError(t('GitHub 的编辑表单不可用，请打开 GitHub 原页面查看。', 'The GitHub edit form is unavailable. Open the original Gist to check it.'));
     }
     return { form, description: input.value, maxDescription: input.maxLength, files: readNativeFiles(form) };
   }
@@ -319,7 +319,7 @@
       result = await requestPage(draft.path || '/', { method: 'POST', body });
     } catch (error) {
       if (error.name === 'TimeoutError' || error instanceof TypeError) {
-        throw uiError(t('未收到 GitHub 的保存结果。请先到原生 Gist 页面确认，再决定是否重试。', 'GitHub did not confirm the save. Check the original Gist before trying again.'));
+        throw uiError(t('未收到 GitHub 的保存结果。请先到 GitHub 原页面确认，再决定是否重试。', 'GitHub did not confirm the save. Check the original Gist before trying again.'));
       }
       throw error;
     }
@@ -381,6 +381,8 @@
 *,*::before,*::after{box-sizing:border-box}
 button,input,textarea,select{font:inherit}
 button,summary{cursor:pointer}
+summary{appearance:none;-webkit-appearance:none;list-style:none}
+summary::-webkit-details-marker{display:none}
 button:disabled{cursor:default;opacity:.52}
 button,a,input,textarea,select,summary{-webkit-tap-highlight-color:transparent}
 [hidden]{display:none!important}
@@ -452,17 +454,19 @@ input.dropdown-trigger{border-color:var(--dropdown-edge);background:var(--input)
 .dropdown-option:focus-visible,.card-menu-actions .btn:focus-visible{outline-offset:-2px}
 .dropdown-option:has(:focus-visible){outline:2px solid var(--accent);outline-offset:-2px}
 /* Library */
-.page-heading{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:16px}
+.page-heading{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:16px}
 .heading-meta,.hint{color:var(--muted);font-size:12px;overflow-wrap:anywhere}
 .page-heading .heading-meta{margin-top:6px}
-.library-search-row{display:flex;gap:var(--gap);margin-bottom:16px}
+.library-search-row{display:flex;align-items:stretch;gap:var(--gap);margin-bottom:16px}
+.library-search-row>#discover-gist{flex:none}
 .search{flex:1;min-width:0;display:flex;align-items:center;gap:6px;padding:3px 7px 3px 12px;border:1px solid var(--edge);border-radius:var(--control-radius);background:var(--input);color:var(--muted)}
 .search:focus-within,.tag-entry:focus-within{outline:2px solid var(--accent);outline-offset:1px}
 .search input:not([type=checkbox],[type=radio]){flex:1;width:100%;min-height:36px;border:0;background:transparent;outline:0;padding-inline:3px}
 .search input::-webkit-search-cancel-button{display:none}
 .search-clear.btn{--control-height:30px}
-.headline{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px;padding:9px;border:1px solid var(--line);border-radius:var(--radius);background:var(--surface)}
+.headline{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px;padding:8px 10px;border:1px solid var(--line);border-radius:var(--radius);background:var(--surface)}
 .library-heading{min-width:0;display:flex;align-items:center;gap:8px;padding-inline:4px;overflow-wrap:anywhere}
+.library-heading h2,.library-heading .heading-meta{line-height:1.3}
 .library-heading h2{font-size:14px}
 .library-heading .heading-meta{white-space:nowrap}
 .library-controls{display:flex;align-items:center;flex-wrap:wrap;gap:var(--gap);min-width:0}
@@ -487,7 +491,7 @@ input.dropdown-trigger{border-color:var(--dropdown-edge);background:var(--input)
 .library-filter-trigger-label{color:var(--muted);font-weight:400}
 .library-filter-menu .facet-popover{width:max-content;min-width:100%;max-width:min(235px,75vw)}
 .library-filter-menu .facet-option[aria-checked="false"]>.ui-icon{visibility:hidden}
-.facet-option input{margin:0;flex:none}
+.facet-option input{margin:0;flex:none;width:15px;height:15px}
 .facet-count{margin-left:auto;color:var(--muted);font:11px var(--mono)}
 .facet-empty,.format-empty{padding:9px;color:var(--muted);font-size:13px}
 .grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px}
@@ -516,7 +520,9 @@ input.dropdown-trigger{border-color:var(--dropdown-edge);background:var(--input)
 .preview-placeholder{display:grid;place-items:center;color:var(--muted);font-size:12px}
 .card-foot,.card-actions,.detail-tags{display:flex;gap:6px;align-items:center;flex-wrap:wrap;min-width:0}
 .card-bottom{display:contents}
-.card-actions{margin-top:auto;padding-top:8px;border-top:1px solid var(--line);color:var(--muted)}
+.card-actions{margin-top:auto;padding-top:8px;border-top:1px solid var(--line);color:var(--ink)}
+.card-stat,.share-chip{color:var(--muted)}
+.card-stat:hover,.share-chip:hover{color:var(--accent)}
 .card-stat{font:12px var(--mono);padding-inline:6px}
 .share-chip{margin-inline-start:auto}
 .pill,.tag-chip{display:inline-flex;align-items:center;max-width:100%;padding:3px 8px;border:1px solid var(--edge);border-radius:999px;background:var(--raised);color:var(--muted);font-size:11px;line-height:1.35;overflow-wrap:anywhere}
@@ -542,15 +548,23 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
 .detail-heading h1{min-width:0;font-size:clamp(17px,2vw,22px)}
 .detail-heading{flex:1 1 240px}
 .rename-title>span{min-width:0;overflow-wrap:anywhere}
-.window-dots{display:inline-flex;gap:5px;align-items:center;margin-inline-end:5px;flex:none}
-.window-dots i{width:8px;height:8px;background:#ef7568;border-radius:50%}
-.window-dots i:nth-child(2){background:#f2c15d}
-.window-dots i:nth-child(3){background:#70c763}
 .editor-title .rename-title{display:inline-flex;align-items:center;gap:8px;max-width:100%;padding:0;border:0;border-radius:4px;background:transparent;color:inherit;text-align:left;overflow-wrap:anywhere}
 .rename-title .ui-icon{color:var(--muted)}
 .rename-title:hover,.rename-title:hover .ui-icon{color:var(--accent)}
 .editor-head{display:flex;align-items:center;gap:8px;padding:7px 9px;border-block:1px solid var(--line);background:var(--raised)}
-.tabs{display:flex;align-items:center;gap:4px;min-width:0;flex:1;overflow:auto;scrollbar-width:thin;padding:3px}
+.tab-strip{position:relative;display:flex;align-items:center;min-width:0;flex:1;gap:2px}
+.tabs{display:flex;align-items:center;gap:4px;min-width:0;flex:1;width:100%;overflow:auto;scrollbar-width:none;padding:3px;scroll-padding-inline:28px}
+.tabs::-webkit-scrollbar{display:none}
+.tab-scroll{--control-height:28px;width:28px;flex:none;color:var(--muted)}
+.tab-scroll:hover:not(:disabled){color:var(--ink)}
+.tab-fade{position:absolute;top:0;bottom:0;z-index:2;width:56px;pointer-events:none;opacity:0}
+.tab-fade-start{left:0;background:linear-gradient(90deg,var(--raised) 12%,transparent)}
+.tab-fade-end{right:0;background:linear-gradient(90deg,transparent,var(--raised) 88%)}
+.tab-strip[data-overflow="start"] .tab-fade-start,.tab-strip[data-overflow="both"] .tab-fade-start,.tab-strip[data-overflow="end"] .tab-fade-end,.tab-strip[data-overflow="both"] .tab-fade-end{opacity:1}
+.tab-strip:has(.tab-scroll-prev:not([hidden])) .tab-fade-start{left:30px}
+.tab-strip:has(.tab-scroll-next:not([hidden])) .tab-fade-end{right:30px}
+.tab-strip:has(.draft-tab-add) .tab-fade-end{opacity:0}
+.draft-tab-add{position:sticky;inset-inline-end:0;z-index:3;flex:none;background:var(--raised);box-shadow:-12px 0 10px var(--raised)}
 .tab,.draft-tab{max-width:240px;background:transparent;color:var(--muted);flex:none}
 .tab{font:12px var(--mono)}
 .tab-name{display:flex;align-items:baseline;min-width:0;overflow:hidden;white-space:nowrap}
@@ -597,7 +611,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
 .source .token-deleted{color:var(--danger)}
 .editor-footer{display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px;padding:7px 12px;border-top:1px solid var(--line);border-radius:0 0 var(--radius) var(--radius);background:var(--surface);color:var(--muted);font:11px/1.6 var(--mono)}
 .editor-notice{padding:7px 12px;color:var(--warning);font-size:12px}
-.detail-foot{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;padding:10px 0}
+.detail-foot{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;padding:12px 2px 4px}
 .detail-foot .account-link{margin-inline-end:3px}
 .action-rail{display:flex;align-items:center;flex-wrap:wrap;gap:5px;padding-block:4px 8px;border-bottom:1px solid var(--line)}
 .action-rail .btn{padding-inline:7px}
@@ -629,7 +643,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
 .field{min-width:0;display:grid;gap:5px;align-content:start}
 .field label,.share-label{font-size:13px;font-weight:620;color:var(--ink)}
 .draft-settings{margin-top:12px}
-.draft-settings summary{display:flex;align-items:center;gap:8px;min-height:44px;padding:8px 12px;border-radius:var(--radius);font-weight:620}
+.draft-settings summary{display:flex;align-items:center;gap:8px;min-height:44px;padding:8px 12px;border-radius:var(--radius);font-weight:620;color:var(--ink)}
 .draft-settings[open] summary{border-bottom:1px solid var(--line);border-radius:var(--radius) var(--radius) 0 0}
 .draft-settings[open] summary .ui-icon{transform:rotate(90deg)}
 .draft-settings summary:hover{background:var(--hover)}
@@ -684,7 +698,9 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
 .toast{position:fixed;bottom:max(16px,env(safe-area-inset-bottom));right:16px;z-index:6;max-width:calc(100% - 32px);padding:9px 13px;border:1px solid var(--accent-line);border-radius:var(--control-radius);background:var(--accent-bg);color:var(--ink);box-shadow:var(--elevated);overflow-wrap:anywhere}
 .preferences-menu{position:relative}
 .compact-profile{display:none}
-.preferences-menu[open]>summary{color:var(--accent);--button-fill:var(--accent-bg)}
+.preferences-menu>summary.btn{border-color:transparent;background:transparent}
+.preferences-menu[open]>summary,.workspace-close:hover{color:var(--accent);--button-fill:var(--accent-bg)}
+.workspace-close:hover{--button-edge:transparent}
 .preferences-menu>.gw-panel{z-index:4;left:auto;right:0;top:calc(100% + 6px);--gw-panel-width:calc(100vw - 66px);--gw-panel-height:calc(100dvh - 94px)}
 .preferences-menu summary .ui-icon{width:19px;height:19px}
 .avatar-initial{display:grid;place-items:center;font-weight:650;font-size:13px;color:var(--accent);background:var(--accent-bg);border-color:var(--accent-line)}
@@ -740,7 +756,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
 @keyframes appear{from{opacity:0;transform:translateY(3px)}}
 @media(max-width:940px){.account-name{display:none}}
 @media(max-width:1000px){.grid{grid-template-columns:repeat(2,minmax(0,1fr))}.top{gap:12px}.language-layout{grid-template-columns:185px minmax(0,1fr);gap:12px}}
-@media(max-width:760px){:host{--nav-height:52px}.shell{width:calc(100% - 28px)}.top-wrap{padding-block:10px 7px}.top{width:calc(100% - 16px);gap:6px;padding-inline:8px}.nav-item{padding-inline:9px}.account-name,.brand{display:none}.content{padding-top:14px}.language-results .grid{grid-template-columns:minmax(0,1fr)}.editor-head{flex-wrap:wrap}.editor-head .tabs{flex-basis:100%}.editor-tools,.draft-tools{margin-left:auto}}
+@media(max-width:760px){:host{--nav-height:52px}.shell{width:calc(100% - 28px)}.top-wrap{padding-block:10px 7px}.top{width:calc(100% - 16px);gap:6px;padding-inline:8px}.nav-item{padding-inline:9px}.account-name,.brand{display:none}.content{padding-top:14px}.language-results .grid{grid-template-columns:minmax(0,1fr)}.editor-head{flex-wrap:wrap}.editor-head .tab-strip{flex-basis:100%}.editor-tools,.draft-tools{margin-left:auto}}
 @media(max-width:550px){
   :host{
     --control-height:44px;
@@ -907,9 +923,11 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
   .editor-title{flex-wrap:nowrap;min-height:var(--control-height)}
   .editor-title>.pill{flex:none}
   .editor-title .rename-title{min-height:var(--control-height)}
-  .window-dots{display:none}
   .editor-head,.tabs{padding:0 2px;gap:2px}
-  .editor-head .tabs{flex-basis:0}
+  .tab-scroll{display:none!important}
+  .tab-fade{width:40px}
+  .tabs{scroll-padding-inline:20px}
+  .editor-head .tab-strip{flex-basis:0}
   .tab,.draft-tab{max-width:min(182px,56vw)}
   .tab{font-size:11px}
   .draft-tab,.draft-tab.active{position:relative;isolation:isolate;background:none;border-color:transparent}
@@ -920,10 +938,10 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
   .draft-tab.active::before{border-color:var(--accent-line);background:var(--accent-bg)}
   .draft-tab .draft-tab-remove{--control-height:44px}
   .draft-tab .tab{min-height:var(--control-height)}
-  .draft-tab-add{position:sticky;inset-inline-end:0;z-index:1;flex:none;background:var(--raised)}
+  .draft-tab-add{background:var(--raised);box-shadow:-12px 0 10px var(--raised)}
   .editor-tools,.draft-tools{justify-content:flex-end;margin-inline-start:auto;gap:1px;flex:none}
-  .editor-head:has(.editor-tools>:nth-child(3)) .tabs,
-  .draft-toolbar:has(.draft-tools .btn.preview-file:not([hidden]) + .rename-file) .tabs{flex-basis:100%}
+  .editor-head:has(.editor-tools>:nth-child(3)) .tab-strip,
+  .draft-toolbar:has(.draft-tools .btn.preview-file:not([hidden]) + .rename-file) .tab-strip{flex-basis:100%}
   .wrap-control{width:var(--control-height)}
   .wrap-control span{display:none}
   .wrap-control .ui-icon{display:inline-block}
@@ -984,7 +1002,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
   .preferences-menu>.gw-panel{right:-12px}
   .library-controls{grid-template-columns:minmax(0,1fr)}
   .detail-title>.actions{margin-left:auto}
-  .editor-head:has(.editor-tools) .tabs{flex-basis:100%}
+  .editor-head:has(.editor-tools) .tab-strip{flex-basis:100%}
   .editor-tools .btn:not(.icon){padding-inline:4px}
 }
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}}
@@ -1118,7 +1136,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
   }
 
   function publicLabel(isPublic) {
-    return isPublic ? t('公开', 'Public') : 'Secret';
+    return isPublic ? t('公开', 'Public') : t('私密', 'Secret');
   }
 
   const workspaceName = t('Gist 工作台', 'Gist Workspace');
@@ -1953,8 +1971,8 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       shadow.getElementById('library-query').focus({ preventScroll: true });
     }, 'btn');
     discover.id = 'discover-gist';
-    attr(discover, 'aria-label', t('搜索公开 Gist', 'Search Public Gists'));
-    discover.append(element('span', 'desktop-copy', t('搜索公开 Gist', 'Search Public Gists')), element('span', 'mobile-copy', t('公开搜索', 'Public')));
+    attr(discover, 'aria-label', t('搜索公开 Gist', 'Search public Gists'));
+    discover.append(element('span', 'desktop-copy', t('搜索公开 Gist', 'Search public Gists')), element('span', 'mobile-copy', t('搜索', 'Search')));
     attr(discover, 'title', t('用当前关键词搜索 GitHub 的公开 Gist', 'Search GitHub for public Gists using these keywords'));
     function updateQuery() {
       if (query.value === state.query) return;
@@ -1990,7 +2008,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     clear.id = 'library-query-clear';
     search.append(clear);
     const visibility = remote ? null : libraryFilterMenu('library-visibility', t('类型', 'Type'), [
-      ['all', t('全部', 'All')], ['public', t('公开', 'Public')], ['secret', 'Secret'],
+      ['all', t('全部', 'All')], ['public', t('公开', 'Public')], ['secret', t('私密', 'Secret')],
     ], state.visibility, value => {
       state.visibility = value;
       state.page = 1;
@@ -2027,7 +2045,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     if (!byLanguage) {
       controls.prepend(language);
       const current = location.pathname.replace(/\/$/, '').match(gistPath);
-      if (current) pageHeader.append(button(t('此页 Gist', 'Current Gist'), () => openDetail(current[0])));
+      if (current) pageHeader.append(button(t('当前 Gist', 'Current Gist'), () => openDetail(current[0])));
     }
     heading.append(refresh);
     header.append(heading, filterToggle, controls);
@@ -2444,7 +2462,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       results.append(grid);
     } else if (!loading && !error) {
       results.append(element('p', 'empty', remote || items.length ? t('没有符合条件的 Gist。', 'No matching Gists.') :
-        state.scope === 'starred' ? t('还没有收藏的 Gist。', 'You haven’t starred any Gists yet.') : t('还没有 Gist。可以从顶部新建一条。', 'No Gists yet. Choose Create to add one.')));
+        state.scope === 'starred' ? t('还没有收藏的 Gist。', 'You haven’t starred any Gists yet.') : t('还没有 Gist。选择「创建」即可新建。', 'No Gists yet. Choose Create to add one.')));
     }
     if (pages > 1) {
       const pager = element('nav', 'pager');
@@ -2524,8 +2542,8 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     titles.append(title, meta);
     header.append(avatar(item.avatar, item.owner), titles);
 
-    const menuActions = [link(t('原始 Gist ↗', 'View on GitHub ↗'), item.path), link(t('修订记录 ↗', 'Revisions ↗'), item.path + '/revisions')];
-    if (item.owner === login) menuActions.push(link(t('原生编辑 ↗', 'Edit on GitHub ↗'), item.path + '/edit'));
+    const menuActions = [link(t('在 GitHub 查看 ↗', 'View on GitHub ↗'), item.path), link(t('修订记录 ↗', 'Revisions ↗'), item.path + '/revisions')];
+    if (item.owner === login) menuActions.push(link(t('在 GitHub 编辑 ↗', 'Edit on GitHub ↗'), item.path + '/edit'));
     header.append(moreMenu(() => textOf(titleOf(item)) + translate(' 操作', ' actions'), menuActions));
 
     const preview = button('', () => openDetail(item.path), 'card-preview');
@@ -2571,7 +2589,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
         const expanded = unfoldedCards.has(item);
         for (const chip of overflow) chip.hidden = !expanded;
         toggle.setAttribute('aria-expanded', String(expanded));
-        setText(toggle, expanded ? t('收起', 'Less') : '+' + overflow.length);
+        setText(toggle, expanded ? t('收起', 'Show less') : '+' + overflow.length);
         attr(toggle, 'aria-label', expanded ? t('收起', 'Show less') :
           t(`再显示 ${overflow.length} 个语言和标签`, `Show ${overflow.length} more languages and tags`));
       }
@@ -3181,7 +3199,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       if (state.detail === item) {
         if (values?.['comment[body]']) state.commentDraft = { body: '', uploading: false, status: '' };
         await openDetail(item.path, null, { selection });
-        if (verify && !verify(state.detail)) throw uiError(t('GitHub 返回的状态未更新，请到原始 Gist 确认。', 'GitHub did not reflect the change. Check the original Gist.'));
+        if (verify && !verify(state.detail)) throw uiError(t('GitHub 返回的状态未更新，请到 GitHub 原页面确认。', 'GitHub did not reflect the change. Check the original Gist.'));
       }
       inform(message || t('GitHub 已接收操作', 'GitHub received the request'));
       return true;
@@ -3196,7 +3214,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
   async function toggleStar(item) {
     const wasStarred = item.actions.isStarred;
     const saved = await runAction(item, item.actions.star, {
-      message: wasStarred ? t('已取消 Star', 'Unstarred') : t('已 Star', 'Starred'),
+      message: wasStarred ? t('已取消收藏', 'Unstarred') : t('已收藏', 'Starred'),
       verify: next => next.actions && next.actions.isStarred !== wasStarred,
     });
     if (saved) invalidateLibrary('starred');
@@ -3208,7 +3226,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     const check = await fetch(sameSite(item.path), {
       cache: 'no-store', mode: 'same-origin', credentials: 'same-origin', signal: AbortSignal.timeout(20000),
     });
-    if (check.status !== 404) throw uiError(t('GitHub 未确认删除，请打开原始 Gist 检查。', 'GitHub did not confirm deletion. Check the original Gist.'));
+    if (check.status !== 404) throw uiError(t('GitHub 未确认删除，请打开 GitHub 原页面检查。', 'GitHub did not confirm deletion. Check the original Gist.'));
     invalidateLibrary();
     if (usingPublicSearch()) void startPublicSearch(publicSearch?.page);
     toLibrary();
@@ -3217,7 +3235,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
   async function publishGist(item) {
     const { doc } = await requestPage(item.path + '/edit');
     const action = readAction(doc, item.path + '/make_public', 'put');
-    if (!action) throw uiError(t('GitHub 未提供转为公开的表单，请打开原始 Gist 检查。', 'GitHub did not provide a form to make this Gist public. Check the original Gist.'));
+    if (!action) throw uiError(t('GitHub 未提供转为公开的表单，请打开 GitHub 原页面检查。', 'GitHub did not provide a form to make this Gist public. Check the original Gist.'));
     await postNativeForm(action);
     const selection = state.selection;
     await openDetail(item.path, null, { selection });
@@ -3225,7 +3243,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       state.detail = item;
       state.selection = selection;
       render();
-      throw uiError(t('GitHub 未确认公开，请打开原始 Gist 检查。', 'GitHub did not confirm the visibility change. Check the original Gist.'));
+      throw uiError(t('GitHub 未确认公开，请打开 GitHub 原页面检查。', 'GitHub did not confirm the visibility change. Check the original Gist.'));
     }
     invalidateLibrary();
     void loadLibrary();
@@ -3238,7 +3256,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       const response = await postNativeForm(item.actions.fork);
       const path = sameSite(response.url).pathname.replace(/\/$/, '');
       if (path === item.path || path.match(gistPath)?.[1]?.toLowerCase() !== login.toLowerCase()) {
-        throw uiError(t('GitHub 没有返回新 Fork，请在原始 Gist 确认。', 'GitHub did not return a new fork. Check the original Gist.'));
+        throw uiError(t('GitHub 没有返回新 Fork，请在 GitHub 原页面确认。', 'GitHub did not return a new fork. Check the original Gist.'));
       }
       await openDetail(path);
       invalidateLibrary('mine');
@@ -3329,7 +3347,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       ['HTTPS', origin + '/' + id + '.git'], ['SSH', 'git@gist.github.com:' + id + '.git'],
     ];
     if (file?.raw) values.push(['Raw', sameSite(file.raw).href]);
-    const pick = libraryFilterMenu('share-type', t('分享方式', 'Share via'), values.map(([name], index) => [index, name]), 0, update);
+    const pick = libraryFilterMenu('share-type', t('分享方式', 'Share as'), values.map(([name], index) => [index, name]), 0, update);
     const field = element('input');
     field.readOnly = true;
     attr(field, 'aria-label', t('分享内容', 'Share content'));
@@ -3358,7 +3376,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     value.append(field, copy);
     choices.append(pick.menu, value, status);
     share.append(heading, element('p', 'heading-meta', titleOf(item)), choices);
-    if (!item.isPublic) share.append(element('p', 'notice', t('Secret Gist 未公开列出，但任何知道链接的人都可以访问。', 'Secret Gists are unlisted, but anyone with the link can view them.')));
+    if (!item.isPublic) share.append(element('p', 'notice', t('私密 Gist 未公开列出，但任何知道链接的人都可以访问。', 'Secret Gists are unlisted, but anyone with the link can view them.')));
     share.append(link(t('在 GitHub 打开 ↗', 'Open on GitHub ↗'), item.path, 'btn ghost'));
     share.addEventListener('click', event => {
       if (!event.composedPath().includes(pick.menu)) pick.menu.open = false;
@@ -3369,13 +3387,6 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     });
     dialog.append(share);
     share.showModal();
-  }
-
-  function windowDots() {
-    const dots = element('span', 'window-dots');
-    dots.setAttribute('aria-hidden', 'true');
-    dots.append(element('i'), element('i'), element('i'));
-    return dots;
   }
 
   function renderDetail() {
@@ -3397,7 +3408,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     if (item.error) {
       const error = element('p', 'notice', item.error);
       error.setAttribute('role', 'alert');
-      main.append(error, link(t('打开原始 Gist ↗', 'Open original Gist ↗'), item.path));
+      main.append(error, link(t('在 GitHub 打开 ↗', 'Open on GitHub ↗'), item.path));
       return;
     }
 
@@ -3416,12 +3427,12 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     const editor = element('div', 'editor detail-editor');
     const header = element('div', 'detail-title');
     const heading = element('div', 'detail-heading');
-    heading.append(windowDots(), element('h1', '', titleOf(item)));
+    heading.append(element('h1', '', titleOf(item)));
     const actions = element('div', 'actions');
     if (item.editable) actions.append(withIcon(button(t('编辑', 'Edit'), editGist), 'edit'));
     const share = withIcon(button(t('分享', 'Share'), () => showShare(item, share, item.files[state.selection]), 'btn primary'), 'share');
     const extra = [
-      link(t('原始 Gist ↗', 'View on GitHub ↗'), item.path), link(t('Star 列表 ↗', 'Stargazers ↗'), item.path + '/stargazers'),
+      link(t('在 GitHub 查看 ↗', 'View on GitHub ↗'), item.path), link(t('收藏列表 ↗', 'Stargazers ↗'), item.path + '/stargazers'),
       link(t('Fork 列表 ↗', 'Forks ↗'), item.path + '/forks'),
     ];
     const subscription = element('div', 'subscription');
@@ -3430,7 +3441,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     if (item.actions.desktop) extra.push(newExternalLink(t('在 GitHub Desktop 打开', 'Open in GitHub Desktop'), item.actions.desktop));
     if (item.editable && !item.isPublic) extra.push(button(t('转为公开', 'Make public'), event => confirmAction({
       title: t('将 Gist 转为公开？', 'Make this Gist public?'),
-      message: () => translate(`「${textOf(titleOf(item))}」将出现在公开列表和搜索结果中，公开后无法改回 Secret。`,
+      message: () => translate(`「${textOf(titleOf(item))}」将出现在公开列表和搜索结果中，公开后无法改回私密。`,
         `“${textOf(titleOf(item))}” will appear in public listings and search results. You cannot make it secret again.`),
       label: t('确认公开', 'Confirm publication'),
       working: t('正在公开 Gist…', 'Making Gist public…'),
@@ -3794,6 +3805,80 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     return section;
   }
 
+  function wrapTabs(tabs) {
+    const strip = element('div', 'tab-strip');
+    const prev = iconButton('left', t('向前查看文件', 'Show previous files'), () => scrollTabs(tabs, -1), 'btn ghost icon tab-scroll tab-scroll-prev');
+    const next = iconButton('right', t('向后查看文件', 'Show next files'), () => scrollTabs(tabs, 1), 'btn ghost icon tab-scroll tab-scroll-next');
+    const startFade = element('span', 'tab-fade tab-fade-start');
+    const endFade = element('span', 'tab-fade tab-fade-end');
+    startFade.setAttribute('aria-hidden', 'true');
+    endFade.setAttribute('aria-hidden', 'true');
+    prev.hidden = true;
+    next.hidden = true;
+    strip.append(prev, tabs, next, startFade, endFade);
+    return strip;
+  }
+
+  function scrollTabs(tabs, direction) {
+    const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
+    tabs.scrollBy({ left: direction * Math.max(160, Math.round(tabs.clientWidth * 0.72)), behavior: reduce ? 'auto' : 'smooth' });
+  }
+
+  function syncTabOverflow(tabs) {
+    const overflow = tabs.scrollWidth - tabs.clientWidth;
+    const strip = tabs.parentElement?.classList.contains('tab-strip') ? tabs.parentElement : tabs;
+    const prev = strip.querySelector?.('.tab-scroll-prev');
+    const next = strip.querySelector?.('.tab-scroll-next');
+    const compact = matchMedia('(max-width:550px)').matches;
+    if (overflow <= 1) {
+      tabs.removeAttribute('data-overflow');
+      strip.removeAttribute('data-overflow');
+      if (prev) prev.hidden = true;
+      if (next) next.hidden = true;
+      return;
+    }
+    const start = tabs.scrollLeft > 1;
+    const end = tabs.scrollLeft < overflow - 1;
+    const value = start && end ? 'both' : start ? 'start' : 'end';
+    tabs.dataset.overflow = value;
+    strip.dataset.overflow = value;
+    if (prev) {
+      prev.hidden = compact;
+      prev.disabled = !start;
+    }
+    if (next) {
+      next.hidden = compact;
+      next.disabled = !end;
+    }
+  }
+
+  function revealSelectedTab(tabs) {
+    const selected = tabs.querySelector('[aria-pressed="true"]');
+    if (!selected) return;
+    const tab = selected.closest('.draft-tab') || selected;
+    const tabsBox = tabs.getBoundingClientRect();
+    const tabBox = tab.getBoundingClientRect();
+    const inset = matchMedia('(max-width:550px)').matches ? 20 : 28;
+    if (tabBox.left < tabsBox.left + inset) tabs.scrollLeft -= tabsBox.left + inset - tabBox.left;
+    else if (tabBox.right > tabsBox.right - inset) tabs.scrollLeft += tabBox.right - (tabsBox.right - inset);
+    if (tabs.scrollLeft < 0) tabs.scrollLeft = 0;
+    syncTabOverflow(tabs);
+  }
+
+  function watchTabOverflow(tabs) {
+    if (!tabs) return;
+    if (tabs.dataset.overflowWatch) {
+      revealSelectedTab(tabs);
+      return;
+    }
+    tabs.dataset.overflowWatch = '';
+    const sync = () => syncTabOverflow(tabs);
+    tabs.addEventListener('scroll', sync, { passive: true });
+    new ResizeObserver(sync).observe(tabs);
+    revealSelectedTab(tabs);
+    requestAnimationFrame(() => revealSelectedTab(tabs));
+  }
+
   function fileTabs(files, select) {
     const tabs = element('div', 'tabs');
     tabs.setAttribute('role', 'group');
@@ -3808,7 +3893,9 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       tab.setAttribute('aria-pressed', String(index === state.selection));
       tabs.append(tab);
     }
-    return tabs;
+    const strip = wrapTabs(tabs);
+    watchTabOverflow(tabs);
+    return strip;
   }
 
   async function copyContent(content) {
@@ -3860,6 +3947,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
         `${state.selection + 1} of ${item.files.length} ${item.files.length === 1 ? 'file' : 'files'}`)));
     body.append(footer);
     editor.append(body);
+    watchTabOverflow(bar.querySelector('.tabs'));
   }
 
   function beginDraft(draft, { selection = 0, fromNative = false, content = '' } = {}) {
@@ -4282,7 +4370,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     titleButton.setAttribute('aria-keyshortcuts', 'F2');
     titleButton.append(titleText, icon('edit'));
     heading.append(titleButton);
-    titleGroup.append(windowDots(), heading);
+    titleGroup.append(heading);
     header.append(titleGroup, element('span', 'pill', isNew ? t('新建草稿', 'New draft') : t('编辑草稿', 'Editing draft')));
     const form = element('form');
     form.noValidate = true;
@@ -4324,7 +4412,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     attr(tabs, 'aria-label', t('Gist 文件', 'Gist files'));
     const tools = element('div', 'draft-tools');
     editor.append(header, bar);
-    bar.append(tabs, tools);
+    bar.append(wrapTabs(tabs), tools);
     const renameActions = new WeakMap();
     let syncFileEditor;
     const activeFile = () => draft.files[state.selection];
@@ -4369,6 +4457,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       updateTabs();
       syncFileEditor = renderEditFile(editor, tools, (name, format) => rename(file, name, format),
         () => renameActions.get(file)?.());
+      watchTabOverflow(tabs);
     }
 
     function addFile() {
@@ -4432,6 +4521,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       });
       const add = iconButton('plus', t('新增文件', 'Add file'), addFile, 'btn icon draft-tab-add');
       tabs.replaceChildren(...labels, add);
+      watchTabOverflow(tabs);
     }
 
     const controls = element('div', 'edit-controls');
@@ -4442,11 +4532,11 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       note.id = 'gist-visibility-note';
       const visibility = element('div', 'draft-visibility');
       const describe = () => {
-        setText(note, draft.isPublic ? t('公开 Gist 可以被他人搜索和查看。', 'Anyone can find and view public Gists.') : t('Secret Gist 不会公开列出，但任何知道链接的人都可以访问。', 'Secret Gists are unlisted, but anyone with the link can view them.'));
+        setText(note, draft.isPublic ? t('公开 Gist 可以被他人搜索和查看。', 'Anyone can find and view public Gists.') : t('私密 Gist 不会公开列出，但任何知道链接的人都可以访问。', 'Secret Gists are unlisted, but anyone with the link can view them.'));
       };
       visibility.setAttribute('role', 'radiogroup');
       attr(visibility, 'aria-label', t('可见范围', 'Visibility'));
-      for (const [value, label] of [['public', t('公开', 'Public')], ['secret', 'Secret']]) {
+      for (const [value, label] of [['public', t('公开', 'Public')], ['secret', t('私密', 'Secret')]]) {
         const option = element('label', 'visibility-option');
         const radio = element('input');
         radio.type = 'radio';
@@ -4483,6 +4573,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     main.append(form);
     renderTabs();
     selectFile(activeFile());
+    watchTabOverflow(tabs);
     if (state.saving) form.querySelectorAll('input,textarea,select,button').forEach(control => { control.disabled = true; });
   }
 
