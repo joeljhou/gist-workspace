@@ -666,6 +666,12 @@ async function checkCommentDraftLifecycle(browser) {
     await openOrb().waitFor();
     servedLogin = 'otheruser';
     await openOrb().click();
+    await page.locator('.account-changed').waitFor();
+    assert.equal(await commentBox().count(), 0);
+    await closeOrb().click();
+    await page.reload();
+    await mountUserscript(page, zhStore);
+    await openOrb().click();
     await commentBox().waitFor();
     assert.equal(await commentBox().inputValue(), '');
 

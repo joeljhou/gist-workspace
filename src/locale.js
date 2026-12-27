@@ -19,6 +19,11 @@
     },
   };
   const listing = {
+    changed: ['GitHub 账号已变更或已退出，请刷新页面。', 'Your GitHub account changed or signed out. Reload this page.'],
+    unexpected: ['GitHub 返回了意外的页面。', 'GitHub returned an unexpected page.'],
+    unverified: ['GitHub 返回的状态未更新，请到 GitHub 原页面确认。', 'GitHub did not reflect the change. Check the original Gist.'],
+    limited: seconds => [`GitHub 请求受限（HTTP 429），${seconds} 秒后可重试。`, `GitHub rate limit (HTTP 429). Retry after ${seconds}s.`],
+    denied: status => [`GitHub 拒绝了请求（HTTP ${status}），请检查登录状态和权限。`, `GitHub denied the request (HTTP ${status}). Check your sign-in and permissions.`],
     incomplete: ['语言未完整', 'Incomplete languages'],
     missingFiles: ['GitHub 未返回完整的文件列表。', 'GitHub did not return the full file list.'],
     repeatedPage: ['GitHub 返回了重复的分页链接，列表尚未读取完整。', 'GitHub returned a repeated page link. Some Gists may be missing.'],

@@ -36,6 +36,7 @@ async function fixture(browser, mount, run) {
     calls.push({ path, time: performance.now() });
     arrivals.emit(path);
     const reply = await replies.get(path);
+    if (typeof reply === 'object') return route.fulfill(reply);
     if (typeof reply === 'string') return route.fulfill({ contentType: 'text/html', body: html(reply) });
     return route.fulfill({ status: reply || 404, body: 'Unavailable' });
   });
@@ -45,7 +46,7 @@ async function fixture(browser, mount, run) {
   const open = () => page.locator('.gw-main[aria-pressed="false"]').click();
   const refresh = page.locator('#library-refresh');
   const progress = page.locator('#library-results .language-progress');
-  const arrival = path => once(arrivals, path, { signal: AbortSignal.timeout(6000) });
+  const arrival = path => once(arrivals, path, { signal: AbortSignal.timeout(6000) }).catch(error => { throw new Error('Missing request ' + path, { cause: error }); });
   const waitFor = (path, action) => Promise.all([arrival(path), action()]);
   try {
     await page.goto(origin + profile);
@@ -55,6 +56,162 @@ async function fixture(browser, mount, run) {
   } finally {
     await page.close();
   }
+}
+
+const editForm = (path, ...names) => '<form method="post" action="' + path + '"><input name="authenticity_token" value="fixture">' +
+  '<input name="gist[description]" value="My Gist"><div class="js-gist-files">' +
+  names.map(name => '<div class="js-gist-file"><input class="js-gist-filename" value="' + name + '">' +
+    '<textarea class="js-blob-contents">42</textarea></div>').join('') + '</div></form>';
+
+async function checkScheduling({ page, serve, hold, open, count, card, waitFor, arrival }) {
+  const paths = ['aaa01', 'aaa02', 'aaa03', 'aaa04', 'aaa05', 'aaa06'].map(id => profile + '/' + id);
+  const [shared, second, queued, fourth] = paths;
+  serve(profile, paths.map(path => row(path)).join(''));
+  serve(profile + '/starred', row('/other/fffff', 1));
+  const releases = paths.map(hold);
+  const edit = hold(shared + '/edit');
+  const otherEdit = hold(queued + '/edit');
+  const failed = [];
+  page.on('requestfailed', request => failed.push(new URL(request.url()).pathname));
+  const aborted = path => page.waitForEvent('requestfailed', request =>
+    request.url() === origin + path && /ABORTED/.test(request.failure().errorText));
+  const click = path => card(path).locator('.card-title').click();
+  const back = () => page.locator('.back').click();
+  await Promise.all([arrival(shared), arrival(second), open()]);
+  await card(shared).waitFor();
+  assert.deepEqual(paths.map(count), [1, 1, 0, 0, 0, 0]);
+  await waitFor(shared + '/edit', () => click(shared));
+  assert.equal(count(shared), 1, 'Detail and enrichment share one transport');
+  await Promise.all([aborted(shared + '/edit'), back()]);
+  assert(!failed.includes(shared), 'Returning to the list must leave its consumer alive');
+  await Promise.all([arrival(queued), arrival(queued + '/edit'), click(queued)]);
+  assert.deepEqual(paths.map(count), [1, 1, 1, 0, 0, 0], 'Queued display read promoted alongside /edit, four total in flight');
+  await Promise.all([aborted(shared), aborted(second), aborted(queued), aborted(queued + '/edit'),
+    page.getByRole('button', { name: '我的收藏', exact: true }).click()]);
+  await card('/other/fffff').waitFor();
+  assert.equal(count(fourth), 0, 'Cancelled queue must not dispatch while active requests unwind');
+  edit(503);
+  otherEdit(503);
+  releases.forEach(resolve => resolve(503));
+}
+
+async function checkReadErrors({ page, serve, open, card, calls, waitFor }) {
+  const path = '/tester/a0001';
+  serve(profile, row(path));
+  serve(path, { status: 429, headers: { 'Retry-After': '1' } });
+  await open();
+  const retry = card(path).locator('.retry-language');
+  await retry.waitFor();
+  assert.match(await retry.getAttribute('title'), /429.*1 秒/);
+  serve(path, 401);
+  await waitFor(path, () => retry.click());
+  const requests = calls.filter(call => call.path === path);
+  assert(requests[1].time - requests[0].time >= 990, 'Respect Retry-After before retrying');
+  await card(path).locator('[title*="401"]').first().waitFor();
+  serve(path, 403);
+  await retry.click();
+  await card(path).locator('[title*="403"]').first().waitFor();
+  // Playwright's route handler does not intercept the second leg of a redirect.
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send('Fetch.enable', { patterns: [{ urlPattern: origin + '/tester/a0002' }] });
+  cdp.on('Fetch.requestPaused', ({ requestId }) => cdp.send('Fetch.fulfillRequest', {
+    requestId, responseCode: 200, body: Buffer.from(html(files(path, 'main.js', 'wrong.py'))).toString('base64'),
+  }));
+  serve(path, { status: 302, headers: { location: '/tester/a0002' } });
+  await retry.click();
+  await card(path).locator('[title*="意外"]').first().waitFor();
+  await cdp.detach();
+  assert.equal(await card(path).locator('.language').count(), 1);
+  serve(path, { status: 302, headers: { location: 'https://example.invalid/wrong' } });
+  await retry.click();
+  await card(path).locator('[title*="连接"]').first().waitFor();
+  assert.equal(await card(path).locator('.language').count(), 1);
+}
+
+async function checkIdentity({ page, serve, hold, open, card, count, waitFor }, mode) {
+  const path = '/tester/c0ffee';
+  const wrong = { contentType: 'text/html', body: '<meta name="user-login" content="stranger">secret content' };
+  const signedOut = { contentType: 'text/html', body: '<main>signed out</main>' };
+  const sibling = '/tester/dead01';
+  const frozen = page.locator('.account-changed');
+  serve(profile, row(path, mode === 'enrichment' ? 2 : 1, 'private.js', true) + row(sibling));
+  serve(path, files(path, 'main.js') + '<include-fragment src="' + path + '/subscription"></include-fragment>');
+  serve(path + '/edit', editForm(path, 'main.js'));
+  const release = hold(sibling);
+  if (mode === 'list') serve(profile, wrong);
+  if (mode === 'enrichment') serve(path, wrong);
+  if (mode === 'display') serve(path, signedOut);
+  if (mode === 'edit') serve(path + '/edit', wrong);
+  if (mode === 'subscription') serve(path + '/subscription', signedOut);
+  if (mode === 'search') serve('/search?q=example', wrong);
+  const cancelled = !['list', 'search', 'enrichment'].includes(mode) &&
+    page.waitForEvent('requestfailed', request => request.url() === origin + sibling);
+  if (cancelled) await waitFor(sibling, open);
+  else await open();
+  if (['display', 'edit', 'subscription'].includes(mode)) await card(path).locator('.card-title').click();
+  if (mode === 'search') {
+    await page.getByRole('button', { name: '代码库', exact: true }).click();
+    await page.locator('#library-query').fill('example');
+    await page.locator('#discover-gist').click();
+  }
+  if (mode === 'host') await page.locator('meta[name="user-login"]').evaluate(node => node.remove());
+  await frozen.waitFor();
+  if (cancelled) assert.match((await cancelled).failure().errorText, /ABORTED/);
+  release(files(sibling, 'main.js', 'stale.rb'));
+  assert.equal(await page.locator('.card,.detail-editor,.comment-form,.editor-input,.nav-item,.account-link').count(), 0);
+  assert.doesNotMatch(await page.locator('#gist-workspace-extension').textContent(), /private\.js|secret content/);
+  await page.locator('.gw-main[aria-pressed="true"]').click();
+  assert.equal(await page.locator('main.content').evaluate(node => node.childElementCount), 0);
+  await open();
+  await frozen.waitFor();
+  assert.equal(count(profile), 1, 'Frozen documents cannot read the previous account again');
+}
+
+async function checkWrites({ page, serve, hold, open, card, waitFor, arrival, count }) {
+  const path = profile + '/c0ffee';
+  const token = '<input name="authenticity_token" value="token">';
+  const detail = files(path, 'main.js') + '<form method="post" action="' + path + '/star">' + token + '</form>' +
+    '<form method="post" action="' + path + '/comments">' + token + '<textarea name="comment[body]"></textarea></form>';
+  serve(profile, row(path, 1));
+  serve(path, detail);
+  serve(path + '/edit', editForm(path, 'main.js'));
+  await open();
+  const go = () => card(path).locator('.card-title').click();
+  await go();
+  const star = hold(path + '/star');
+  await waitFor(path + '/star', () => page.locator('.action-rail button[aria-pressed]').click());
+  await page.locator('.back').click();
+  const read = arrival(path);
+  star('ok');
+  await read;
+  await page.locator('.toast').filter({ hasText: '状态未更新' }).waitFor();
+  await card(path).waitFor();
+  await go();
+  const text = page.locator('.comment-form textarea');
+  const send = page.locator('.comment-form button[type="submit"]');
+  await text.fill('verify me');
+  serve(path + '/comments', 'ok');
+  await waitFor(path, () => send.click());
+  await page.locator('.comment-form button[type="submit"]:enabled').waitFor();
+  assert.equal(await text.inputValue(), 'verify me', 'HTTP success without verification must retain the draft');
+  const complete = hold(path + '/comments');
+  await waitFor(path + '/comments', () => send.click());
+  await page.getByRole('button', { name: '编辑', exact: true }).click();
+  const editor = page.locator('.editor-input');
+  await editor.fill('keep these edits');
+  await editor.evaluate(node => { window.originalEditor = node; });
+  serve(path, detail + '<div class="js-comment-container"><a class="author">tester</a><div class="comment-body">verify me</div></div>');
+  const verify = arrival(path);
+  complete('ok');
+  await verify;
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.equal(await editor.inputValue(), 'keep these edits');
+  assert(await editor.evaluate(node => node === window.originalEditor));
+  assert.equal(count(path + '/comments'), 2);
+  await page.getByRole('button', { name: '取消', exact: true }).click();
+  await page.getByRole('button', { name: '放弃修改', exact: true }).click();
+  await page.locator('.comment').getByText('verify me', { exact: true }).waitFor();
+  assert.equal(await text.inputValue(), '');
 }
 
 async function checkRecovery({ page, serve, hold, count, card, language, open, refresh, progress, waitFor }) {
@@ -280,16 +437,19 @@ async function checkSlowNetwork({ page, serve, hold, calls, card, open, refresh,
     return arrival(path);
   };
   await open();
-  await Promise.all(paths.slice(0, 4).map(waitUntilStarted));
+  await Promise.all(paths.slice(0, 2).map(waitUntilStarted));
   await card(paths[0]).waitFor();
   assert.equal(await refresh.getAttribute('aria-busy'), 'false');
-  await page.waitForTimeout(4200); // Produce two genuinely slow successful reads.
-  assert.equal(requests().length, 4);
+  await page.waitForTimeout(4200);
+  assert.equal(requests().length, 2, 'Only two background transports');
   await success(0);
+  await page.locator('#library-query').fill('main');
+  await waitUntilStarted(paths[2]);
   await success(1);
-  assert.equal(requests().length, 4, 'After slow responses, leave at most two requests running');
+  await waitUntilStarted(paths[3]);
+  assert.equal(requests().length, 4, 'Slow responses limit even foreground enrichment to two');
   const timedOut = card(paths[2]).locator('.retry-language');
-  await timedOut.waitFor({ timeout: 18000 });
+  await timedOut.waitFor({ timeout: 22000 });
   const elapsed = performance.now() - requests().find(call => call.path === paths[2]).time;
   assert(elapsed >= 14900 && elapsed <= 21000, 'Normal timeout in ms: ' + elapsed);
   await card(paths[3]).locator('.retry-language').waitFor();
@@ -311,9 +471,10 @@ async function checkSlowNetwork({ page, serve, hold, calls, card, open, refresh,
   await success(10);
   await success(11);
   release[12](files(paths[12], 'main.js', 'extra.py'));
-  await Promise.all(paths.slice(13).map(waitUntilStarted));
-  assert.equal(requests().length, 17, 'Restore four slots after nine fast reads');
+  await Promise.all(paths.slice(13, 16).map(waitUntilStarted));
+  assert.equal(requests().length, 16, 'The recovered window still reserves one interaction slot');
   for (let index = 13; index < paths.length; index++) {
+    await waitUntilStarted(paths[index]);
     release[index](files(paths[index], 'main.js', 'extra.py'));
   }
   await page.locator('#library-results .language-progress').getByText('语言 · 失败 2 条', { exact: true }).waitFor();
@@ -331,6 +492,12 @@ async function checkSlowNetwork({ page, serve, hold, calls, card, open, refresh,
 }
 
 module.exports = async function checkListing(browser, mount) {
+  await fixture(browser, mount, checkScheduling);
+  await fixture(browser, mount, checkReadErrors);
+  for (const mode of ['list', 'display', 'edit', 'enrichment', 'search', 'subscription', 'host']) {
+    await fixture(browser, mount, context => checkIdentity(context, mode));
+  }
+  await fixture(browser, mount, checkWrites);
   await fixture(browser, mount, checkRecovery);
   await fixture(browser, mount, checkSlowNetwork);
 };

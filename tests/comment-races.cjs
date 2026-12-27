@@ -70,6 +70,14 @@ module.exports = async function checkCommentRaces(browser, mount) {
   const status = form.locator('[role="status"]');
   const open = () => page.locator('.gw-main[aria-pressed="false"]').click();
   const close = () => page.locator('.gw-main[aria-pressed="true"]').click();
+  const frozen = page.locator('.account-changed');
+  const freshDocument = async () => {
+    await close();
+    await page.goto(origin + gist);
+    if (mount) await mount(page);
+    await open();
+    await box.waitFor();
+  };
   const changePath = path => page.evaluate(path => history.replaceState(history.state, '', path), path);
   async function reopen() {
     await close();
@@ -120,13 +128,19 @@ module.exports = async function checkCommentRaces(browser, mount) {
     const confirmBob = await pause(gist, open);
     assert.equal(await form.count(), 0, 'Never mount a previous draft before the response confirms the viewer');
     await confirmBob();
+    await frozen.waitFor();
+    assert.equal(await form.count(), 0);
+    await oldUpload();
+    await close();
+    await open();
+    await frozen.waitFor();
+    await freshDocument();
     assert.equal(await box.inputValue(), '');
     await box.fill('Bob draft');
-    await oldUpload();
     assert.equal(await box.inputValue(), 'Bob draft');
     await reopen();
-    assert.equal(await page.locator('meta[name="user-login"]').getAttribute('content'), 'alice');
-    assert.equal(await box.inputValue(), 'Bob draft', 'The stale host login must not discard a confirmed Bob draft');
+    assert.equal(await page.locator('meta[name="user-login"]').getAttribute('content'), 'bob');
+    assert.equal(await box.inputValue(), 'Bob draft', 'A fresh document must preserve the confirmed Bob draft');
     await attach('done.png');
     await status.getByText('已添加 1 个附件。', { exact: true }).waitFor();
     const done = 'Bob draft\n![done.png](' + asset + ')\n';
@@ -143,32 +157,31 @@ module.exports = async function checkCommentRaces(browser, mount) {
     const both = done + '![pending.png](' + asset + ')\n';
     assert.equal(await box.inputValue(), both);
 
-    // The obsolete request has the wrong viewer and is still reading its raw file.
+    // The obsolete raw file read must be aborted before reopening.
     await close();
-    viewer = 'alice';
-    const stale = await pause(raw, open);
+    let releaseRaw;
+    delays.set(raw, new Promise(resolve => { releaseRaw = resolve; }));
+    const failedRaw = page.waitForEvent('requestfailed', request => request.url() === origin + raw);
+    await Promise.all([page.waitForRequest(origin + raw), open()]);
     assert.equal(await form.count(), 0);
-    viewer = 'Bob';
-    await reopen();
-    await stale();
-    assert.equal(await box.inputValue(), both);
     await close();
-    viewer = '';
-    await open();
-    await page.locator('.detail-editor').waitFor();
-    assert.equal(await form.count(), 0, 'An unconfirmed viewer cannot see an old draft');
-    await close();
-    viewer = 'bob';
+    assert.match((await failedRaw).failure().errorText, /ABORTED/);
+    releaseRaw(200);
     await changePath(gist.toUpperCase() + '/');
     await open();
     assert.equal(await box.inputValue(), both);
     await changePath(gist);
     await reopen();
     assert.equal(await box.inputValue(), both);
+    await close();
+    viewer = '';
+    await open();
+    await frozen.waitFor();
+    assert.equal(await form.count(), 0, 'Signing out freezes the previous session');
 
     // POST finishes while closed. A second submit must not replay the accepted text.
     viewer = 'alice';
-    await reopen();
+    await freshDocument();
     assert.equal(await box.inputValue(), '');
     const accepted = await submit('Accepted while closed');
     await accepted();
@@ -187,6 +200,7 @@ module.exports = async function checkCommentRaces(browser, mount) {
     await checkReleased();
     await form.evaluate(node => { node.dataset.reopened = 'true'; node.requestSubmit(); });
     await delayed();
+    await form.getByText('发表评论', { exact: true }).waitFor();
     assert.equal(await box.inputValue(), '');
     assert.equal(await send.isDisabled(), true);
     assert.equal(await form.getAttribute('data-reopened'), 'true');
@@ -233,6 +247,7 @@ module.exports = async function checkCommentRaces(browser, mount) {
     await box.fill('Replacement');
     await box.fill('Same text');
     await edited();
+    await form.getByText('发表评论', { exact: true }).waitFor();
     assert.equal(await box.inputValue(), 'Same text');
     assert.equal(await send.isEnabled(), true);
     await reopen();
@@ -248,15 +263,6 @@ module.exports = async function checkCommentRaces(browser, mount) {
     await replaced();
     assert.equal(await box.inputValue(), 'Recreated');
 
-    const otherAccount = await submit('Alice post');
-    viewer = 'bob';
-    await open();
-    assert.equal(await box.inputValue(), '');
-    await box.fill('Bob replacement');
-    await otherAccount();
-    assert.equal(await box.inputValue(), 'Bob replacement');
-    await reopen();
-    assert.equal(await box.inputValue(), 'Bob replacement');
     const otherPath = await submit('Original path');
     await changePath(other);
     await open();
@@ -265,10 +271,24 @@ module.exports = async function checkCommentRaces(browser, mount) {
     await otherPath();
     assert.equal(await box.inputValue(), 'Another Gist');
     assert.equal(page.url(), origin + other);
+    await close();
+    await changePath(gist);
+    await open();
+    const otherAccount = await submit('Alice post');
+    viewer = 'bob';
+    await open();
+    await frozen.waitFor();
+    assert.equal(await form.count(), 0);
+    await otherAccount();
+    await freshDocument();
+    assert.equal(await box.inputValue(), '');
+    await box.fill('Bob replacement');
+    await reopen();
+    assert.equal(await box.inputValue(), 'Bob replacement');
     assert.deepEqual(attempts, ['Accepted while closed', 'Accepted after reopen', 'Try again', 'Try again',
-      'Offline draft', 'Original text', 'Same text', 'Recreated', 'Alice post', 'Original path']);
+      'Offline draft', 'Original text', 'Same text', 'Recreated', 'Original path', 'Alice post']);
     assert.deepEqual(posted, ['Accepted while closed', 'Accepted after reopen', 'Try again',
-      'Original text', 'Same text', 'Recreated', 'Alice post', 'Original path']);
+      'Original text', 'Same text', 'Recreated', 'Original path', 'Alice post']);
     assert.deepEqual(errors, []);
   } finally {
     await page.close();

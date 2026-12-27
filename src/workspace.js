@@ -139,22 +139,165 @@
     return url;
   }
 
-  async function requestPage(path, options) {
-    const response = await fetch(sameSite(path), {
-      cache: 'no-store',
-      mode: 'same-origin',
-      credentials: 'same-origin',
-      signal: AbortSignal.timeout(25000),
-      ...options,
-    });
-    if (response.status === 401 || response.status === 403) throw uiError(t('GitHub 拒绝了请求，请检查 Gist 登录状态后重试。', 'GitHub denied the request. Check that you are signed in to Gist and try again.'));
-    if (!response.ok) throw uiError(t(`GitHub Gist 返回 HTTP ${response.status}。`, `GitHub Gist returned HTTP ${response.status}.`));
-    const url = sameSite(response.url);
-    const html = await response.text();
-    options?.signal?.throwIfAborted();
-    return { doc: new DOMParser().parseFromString(html, 'text/html'), url };
+  const priority = { interaction: 0, page: 1, filter: 2, background: 3 };
+  const reads = {
+    active: new Set(), queue: new Set(), shared: new Map(), generation: 0,
+    retryAt: 0, wake: null, frozen: false, scheduled: false,
+  };
+  const listingDetails = { limit: 4, failures: 0, fast: 0 };
+
+  function readError(kind, message, extra) {
+    return Object.assign(uiError(message), { kind }, extra);
   }
 
+  function checkResponse(response) {
+    const { status } = response;
+    if (status === 429) {
+      const value = response.headers.get('Retry-After')?.trim() || '';
+      const delay = /^\d+$/.test(value) ? Number(value) * 1000 : Date.parse(value) - Date.now();
+      const wait = Number.isFinite(delay) ? Math.max(0, delay) : 60000;
+      reads.retryAt = Math.max(reads.retryAt, Date.now() + wait);
+      throw readError('rateLimit', t(...listing.limited(Math.ceil(wait / 1000))), { status, retryAt: reads.retryAt });
+    }
+    if (status === 401 || status === 403) {
+      throw readError('auth', t(...listing.denied(status)), { status });
+    }
+    if (!response.ok) throw readError('http', t('GitHub Gist 返回 HTTP ' + status + '。', 'GitHub Gist returned HTTP ' + status + '.'), { status });
+  }
+
+  function scheduleReads() {
+    if (reads.scheduled || reads.frozen) return;
+    reads.scheduled = true;
+    queueMicrotask(drainReads);
+  }
+
+  function drainReads() {
+    reads.scheduled = false;
+    if (reads.frozen || !reads.queue.size) return;
+    const delay = reads.retryAt - Date.now();
+    if (delay > 0) {
+      clearTimeout(reads.wake);
+      reads.wake = setTimeout(scheduleReads, Math.min(delay, 2147483647));
+      return;
+    }
+    while (reads.active.size < 4 && reads.queue.size) {
+      const active = [...reads.active];
+      const reserved = active.filter(job => job.slot !== priority.interaction).length >= 3;
+      const enrichment = active.filter(job => job.slot >= priority.filter);
+      const background = enrichment.filter(job => job.slot === priority.background);
+      let next;
+      for (const job of reads.queue) {
+        if (next && next.rank <= job.rank) continue;
+        if (job.rank !== priority.interaction && reserved) continue;
+        if (job.rank >= priority.filter && enrichment.length >= listingDetails.limit) continue;
+        if (job.rank === priority.background && background.length >= 2) continue;
+        next = job;
+        if (job.rank === priority.interaction) break;
+      }
+      if (!next) break;
+      reads.queue.delete(next);
+      next.slot = next.rank;
+      reads.active.add(next);
+      for (const consumer of next.consumers) consumer.start();
+      void performRead(next);
+    }
+  }
+
+  function forgetRead(job) {
+    reads.queue.delete(job);
+    if (reads.shared.get(job.key) === job) reads.shared.delete(job.key);
+  }
+
+  async function performRead(job) {
+    let result, failure;
+    try {
+      result = await job.run(job.controller.signal);
+    } catch (error) {
+      failure = job.controller.signal.reason || error;
+      if (failure instanceof TypeError) failure.kind = 'network';
+    } finally {
+      reads.active.delete(job);
+      forgetRead(job);
+      for (const consumer of job.consumers) consumer.finish(failure, result);
+      scheduleReads();
+    }
+  }
+
+  // Deadlines belong to consumers, not the shared fetch. Time waiting for a
+  // slot (or Retry-After) is not counted as time spent reading the response.
+  function scheduleRead(run, { key, signal, rank = priority.interaction, timeout = 25000, onStart, track } = {}) {
+    return new Promise((resolve, reject) => {
+      if (reads.frozen) throw readError('identity', t(...listing.changed));
+      signal?.throwIfAborted();
+      let job = key && reads.shared.get(key);
+      if (!job) {
+        job = { key, run, rank, consumers: new Set(), controller: new AbortController() };
+        reads.queue.add(job);
+        if (key) reads.shared.set(key, job);
+      }
+      let timer;
+      const cancel = () => consumer.finish(signal.reason);
+      const consumer = {
+        rank,
+        start() {
+          onStart?.();
+          timer = setTimeout(() => this.finish(new DOMException('Timed out', 'TimeoutError')), timeout);
+        },
+        finish(error, value) {
+          if (!job.consumers.delete(this)) return;
+          clearTimeout(timer);
+          signal?.removeEventListener('abort', cancel);
+          if (!job.consumers.size) {
+            forgetRead(job);
+            if (reads.active.has(job)) job.controller.abort(error);
+          } else if (reads.queue.has(job)) {
+            job.rank = Math.min(...[...job.consumers].map(entry => entry.rank));
+          }
+          if (error) reject(error);
+          else resolve(value);
+        },
+      };
+      job.consumers.add(consumer);
+      signal?.addEventListener('abort', cancel, { once: true });
+      job.rank = Math.min(job.rank, rank);
+      if (reads.active.has(job)) consumer.start();
+      track?.(next => {
+        if (!job.consumers.has(consumer) || next >= consumer.rank) return;
+        consumer.rank = next;
+        job.rank = Math.min(job.rank, next);
+        scheduleReads();
+      });
+      scheduleReads();
+    });
+  }
+
+  async function readDocument(url, signal, options = {}) {
+    if (reads.frozen) throw readError('identity', t(...listing.changed));
+    const response = await fetch(url, {
+      cache: 'no-store', mode: 'same-origin', credentials: 'same-origin', signal, ...options,
+    });
+    signal.throwIfAborted();
+    checkResponse(response);
+    const finalUrl = sameSite(response.url);
+    const html = await response.text();
+    signal.throwIfAborted();
+    const doc = new DOMParser().parseFromString(html, 'text/html');
+    if (reads.frozen || (doc.querySelector('meta[name="user-login"]')?.content || '') !== (login || '')) {
+      freezeWorkspace();
+      throw readError('identity', t(...listing.changed));
+    }
+    // Creation follows a 303 to a newly assigned Gist. saveGist validates it.
+    if (options.method !== 'POST' && normalizedPathname(finalUrl.pathname) !== normalizedPathname(url.pathname)) {
+      throw readError('path', t(...listing.unexpected));
+    }
+    return { doc, url: finalUrl };
+  }
+
+  function requestPage(path, { headers, ...options } = {}) {
+    const url = sameSite(path);
+    const key = [login, reads.generation, normalizedPathname(url.pathname), url.search].join('|');
+    return scheduleRead(signal => readDocument(url, signal, { headers }), { ...options, key });
+  }
 
   function secretLabel(container) {
     return [...container.querySelectorAll('.Label')].some(label => /^secret$/i.test(label.textContent.trim()));
@@ -196,10 +339,7 @@
       requestUrl.searchParams.set('direction', direction);
       requestUrl.searchParams.set('sort', field);
     }
-    const { doc, url } = await requestPage(requestUrl, {
-      signal: AbortSignal.any([signal, AbortSignal.timeout(25000)]),
-    });
-    if (doc.querySelector('meta[name="user-login"]')?.content !== login) throw uiError(t('GitHub 登录已变更，请重新打开工作台。', 'Your GitHub account changed. Reopen the workspace.'));
+    const { doc, url } = await requestPage(requestUrl, { signal, rank: priority.page });
     const rows = [...doc.querySelectorAll('.gist-snippet')];
     const page = Number(url.searchParams.get('page')) || 1;
     const next = [...doc.querySelectorAll('a[rel="next"], .pagination a, .paginate-container a, a[href*="page="], a[href*="since="]')]
@@ -215,11 +355,7 @@
     return { items, next };
   }
 
-  async function readListingFiles(item, signal, retry) {
-    const { doc, url } = await requestPage(item.path, {
-      signal: AbortSignal.any([signal, AbortSignal.timeout(retry ? 25000 : 18000)]),
-    });
-    if (normalizedPathname(url.pathname) !== normalizedPathname(item.path)) throw uiError(t(...listing.missingFiles));
+  function readListingFiles(item, doc) {
     const files = nativePageFiles(doc, 32);
     if (!files.length) throw uiError(t(...listing.missingFiles));
     const languages = files.map(file => detectLanguage(file.name, file.visibleCode).name);
@@ -231,7 +367,7 @@
     };
   }
 
-  const listingDetails = { active: 0, limit: 4, failures: 0, fast: 0, foreground: [], background: [] };
+  const listingJobs = new WeakMap();
 
   function enrichmentFailed(item) {
     return item.enrichmentStatus === 'failed' || item.enrichmentStatus === 'partial';
@@ -251,53 +387,49 @@
     }
   }
 
-  async function runListingDetail({ item, source, signal, retry }) {
-    item.enrichmentStatus = 'active';
-    const started = performance.now();
+  async function runListingDetail(item, source, rank, retry) {
+    const controller = new AbortController();
+    const signal = AbortSignal.any([source.controller.signal, controller.signal]);
+    const job = { controller };
+    listingJobs.set(item, job);
+    item.enrichmentStatus = 'queued';
+    item.enrichmentError = null;
+    let started;
     try {
-      const update = await readListingFiles(item, signal, retry);
+      const { doc } = await requestPage(item.path, {
+        signal, rank, timeout: retry ? 25000 : 18000,
+        track: promote => { job.promote = promote; },
+        onStart() {
+          started = performance.now();
+          item.enrichmentStatus = 'active';
+          if (source === currentListing()) renderLoadedLibrary();
+        },
+      });
       if (signal.aborted) return;
-      Object.assign(item, update);
+      Object.assign(item, readListingFiles(item, doc));
     } catch (error) {
       if (signal.aborted) return;
       item.enrichmentStatus = 'failed';
       item.enrichmentError = errorMessage(error);
+    } finally {
+      if (listingJobs.get(item) === job) listingJobs.delete(item);
     }
     adjustListingConcurrency(performance.now() - started, enrichmentFailed(item));
     if (source === currentListing()) renderLoadedLibrary();
   }
 
-  function drainListingDetails() {
-    while (listingDetails.active < listingDetails.limit) {
-      const job = listingDetails.foreground.shift() || listingDetails.background.shift();
-      if (!job) return;
-      if (job.signal.aborted) continue;
-      listingDetails.active++;
-      void runListingDetail(job).finally(() => {
-        listingDetails.active--;
-        drainListingDetails();
-      });
-    }
-  }
-
-  function enrichListingItems(source, items, { retry = false, resume = false } = {}) {
-    const { signal } = source.controller;
-    if (signal.aborted) return;
-    const queue = retry || source === publicSearch ? listingDetails.foreground : listingDetails.background;
+  function enrichListingItems(source, items, { retry = false, resume = false, foreground = false } = {}) {
+    if (source.controller.signal.aborted || reads.frozen) return;
+    const rank = retry || foreground ? priority.filter : priority.background;
     for (const item of items) {
+      if (item.enrichmentStatus === 'queued') listingJobs.get(item)?.promote(rank);
       if (item.enrichmentStatus !== 'notRequested' && !((retry || resume) && enrichmentFailed(item))) continue;
-      item.enrichmentStatus = 'queued';
-      item.enrichmentError = null;
-      queue.push({ item, source, signal, retry });
+      void runListingDetail(item, source, rank, retry);
     }
-    drainListingDetails();
   }
 
   function abortListing(source) {
-    const { signal } = source.controller;
     source.controller.abort();
-    listingDetails.foreground = listingDetails.foreground.filter(job => job.signal !== signal);
-    listingDetails.background = listingDetails.background.filter(job => job.signal !== signal);
     // A refresh can retain the previous rows until the first page succeeds.
     for (const item of source.items || []) {
       if (item.enrichmentStatus === 'active' || item.enrichmentStatus === 'queued') item.enrichmentStatus = 'notRequested';
@@ -313,9 +445,8 @@
     }).filter(file => file.name);
   }
 
-  async function getNativeForm(path = '') {
-    const { doc } = await requestPage(path ? path + '/edit' : '/');
-    if (doc.querySelector('meta[name="user-login"]')?.content !== login) throw uiError(t('请先登录 GitHub Gist。', 'Sign in to GitHub Gist first.'));
+  async function getNativeForm(path = '', signal) {
+    const { doc } = await requestPage(path ? path + '/edit' : '/', { signal });
     const input = doc.querySelector('[name="' + descriptionField + '"]');
     const form = input?.form;
     if (!form || form.method.toLowerCase() !== 'post' ||
@@ -363,7 +494,8 @@
 
     let result;
     try {
-      result = await requestPage(draft.path || '/', { method: 'POST', body });
+      result = await readDocument(sameSite(draft.path || '/'), AbortSignal.timeout(25000), { method: 'POST', body });
+      reads.generation++;
     } catch (error) {
       if (error.name === 'TimeoutError' || error instanceof TypeError) {
         throw uiError(t('未收到 GitHub 的保存结果。请先到 GitHub 原页面确认，再决定是否重试。', 'GitHub did not confirm the save. Check the original Gist before trying again.'));
@@ -1330,6 +1462,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
   let toastTimeout;
   let confirmation;
   function inform(message) {
+    if (reads.frozen) return;
     clearTimeout(toastTimeout);
     setText(toast, message);
     toast.hidden = false;
@@ -1498,6 +1631,53 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     else openWorkspace();
   }
 
+  let detailController;
+  function cancelDetail() {
+    state.detailRequest++;
+    detailController?.abort(new DOMException('Superseded', 'AbortError'));
+    detailController = undefined;
+  }
+
+  function freezeWorkspace() {
+    if (reads.frozen) return;
+    reads.frozen = true;
+    clearTimeout(reads.wake);
+    cancelDetail();
+    invalidateLibrary();
+    stopPublicSearch();
+    const error = readError('identity', t(...listing.changed));
+    for (const job of [...reads.queue, ...reads.active]) {
+      for (const consumer of job.consumers) consumer.finish(error);
+    }
+    unfoldedCards.clear();
+    clearCommentDraft();
+    clearDraft();
+    Object.assign(state, {
+      view: 'library', detail: null, visiblePaths: [], tag: '', query: '', publicQuery: '',
+      languages: [], saveError: '', saving: false, libraryScroll: 0,
+    });
+    for (const popup of dialog.querySelectorAll('dialog')) {
+      popup.close();
+      popup.remove();
+    }
+    nav.replaceChildren();
+    brand.disabled = true;
+    top.querySelectorAll('.account-link,.compact-profile').forEach(node => node.remove());
+    toast.hidden = true;
+    setText(toast, '');
+    render();
+  }
+
+  // A native navigation or sign-out can also update the host document in place.
+  if (login) {
+    const identityObserver = new MutationObserver(() => {
+      if (document.querySelector('meta[name="user-login"]')?.content === login) return;
+      identityObserver.disconnect();
+      freezeWorkspace();
+    });
+    identityObserver.observe(document.head, { subtree: true, childList: true, attributes: true, attributeFilter: ['name', 'content'] });
+  }
+
   function openWorkspace(destination = 'current', content = '') {
     if (state.open) {
       if (destination === 'create' && login) leaveDraft(() => newGist(false, content));
@@ -1516,7 +1696,8 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     dialog.showModal();
     workspaceLauncher.place();
     restoreTabIdentity = showWorkspaceTabIdentity();
-    if (login && destination === 'library') setScope('language');
+    if (reads.frozen) render();
+    else if (login && destination === 'library') setScope('language');
     else if (login && destination === 'create') newGist(true, content);
     else openCurrentPage();
     notifyWorkspaceState();
@@ -1616,8 +1797,8 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
   }
 
   function finishCloseWorkspace() {
-    const nativePath = login ? nativeWorkspacePath() : location.pathname;
-    const samePage = !login || isSameNativePage(nativePath);
+    const nativePath = login && !reads.frozen ? nativeWorkspacePath() : location.pathname;
+    const samePage = reads.frozen || !login || isSameNativePage(nativePath);
     if (state.view === 'library') state.libraryScroll = dialog.scrollTop;
     disposeEditorObserver();
     disposeTabOverflowWatchers();
@@ -1625,7 +1806,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     syncWordWrap = undefined;
     pauseLibrary();
     stopPublicSearch();
-    state.detailRequest++;
+    cancelDetail();
     state.open = false;
     if (state.draft) {
       clearDraft();
@@ -1748,11 +1929,12 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
   }
 
   function loadLibrary({ force = false, resume = false } = {}) {
-    if (usingPublicSearch()) return;
+    if (reads.frozen || usingPublicSearch()) return;
     const scope = librarySource(state.scope);
     const sort = scope === 'starred' ? state.starredSort : state.personalSort;
     let entry = libraryCache.get(scope);
     if (force || entry?.sort !== sort) {
+      reads.generation++;
       if (entry) abortListing(entry);
       entry = {
         scope, sort, controller: new AbortController(), error: '', baseStatus: 'idle',
@@ -1819,7 +2001,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       }
       if (page > 1) url.searchParams.set('p', page);
       const { signal } = request.controller;
-      const pending = requestPage(url, { signal: AbortSignal.any([signal, AbortSignal.timeout(20000)]) })
+      const pending = requestPage(url, { signal, rank: priority.page, timeout: 20000 })
         .then(({ doc, url: responseUrl }) => {
           signal.throwIfAborted();
           if (responseUrl.pathname !== '/search') throw uiError(t('GitHub 未返回搜索结果。', 'GitHub did not return search results.'));
@@ -1851,7 +2033,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     refineTimer = undefined;
     const request = publicSearch;
     if (!request || !refiningPublicSearch() || request.baseStatus === 'reading' || request.error) return;
-    if (state.languages.length) enrichListingItems(request, request.byPath.values());
+    if (state.languages.length || libraryFilterQuery()) enrichListingItems(request, request.byPath.values(), { foreground: true });
     if (request.scanning) return;
     if (request.results.size >= request.pages) {
       // A manual page change may have filled the gap left by a failed scan.
@@ -1879,7 +2061,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
         if (request.results.has(page)) continue;
         const result = await readPublicPage(request, page);
         if (request !== publicSearch || !refiningPublicSearch()) break;
-        if (state.languages.length) enrichListingItems(request, result.items);
+        if (state.languages.length || libraryFilterQuery()) enrichListingItems(request, result.items, { foreground: true });
         renderLoadedLibrary();
       }
     } catch (error) {
@@ -1891,7 +2073,9 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
   }
 
   async function startPublicSearch(page = 1, { focusPage = false, reuse = false } = {}) {
+    if (reads.frozen) return;
     if (!reuse || !publicSearch) {
+      reads.generation++;
       pauseLibrary();
       stopPublicSearch();
       publicSearch = {
@@ -1989,13 +2173,21 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
   }
 
   function render() {
-    renderTop();
+    if (!reads.frozen) renderTop();
     disposeEditorObserver();
     disposeTabOverflowWatchers();
     cancelLibraryRenderFrame();
     detachCommentDraft();
     syncWordWrap = undefined;
     main.replaceChildren();
+    if (reads.frozen) {
+      if (state.open) {
+        const warning = element('p', 'notice account-changed', t(...listing.changed));
+        warning.setAttribute('role', 'alert');
+        main.append(warning);
+      }
+      return;
+    }
     if (!login) {
       main.append(element('h1', '', t('我的 Gist', 'My Gists')), element('p', 'empty', t('登录 GitHub Gist 后重新打开工作台。', 'Sign in to GitHub Gist and reopen the workspace.')));
       return;
@@ -2530,6 +2722,9 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     const visibility = remote ? 'all' : state.visibility;
     const refining = refiningPublicSearch();
     const items = libraryItems();
+    if (source && (state.languages.length || libraryFilterQuery())) {
+      enrichListingItems(source, items, { foreground: true });
+    }
     const scanning = refining && source && !source.error && (source.scanning || refineTimer !== undefined ||
       (!source.refineError && source.results.size < source.pages));
     const loading = !source || source.baseStatus === 'reading' || scanning;
@@ -3245,7 +3440,8 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
   }
 
   function toLibrary() {
-    state.detailRequest++;
+    if (reads.frozen) return;
+    cancelDetail();
     state.detail = null;
     clearDraft();
     clearCommentDraft();
@@ -3275,16 +3471,19 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     });
   }
 
-  async function readPublicFile(file) {
+  async function readPublicFile(file, signal) {
     try {
-      const result = await fetch(sameSite(file.raw), {
-        mode: 'cors', credentials: 'omit', signal: AbortSignal.timeout(8000), cache: 'force-cache',
-      });
-      if (!result.ok || !/^https:\/\/gist(?:\.github|\.githubusercontent)\.com\//i.test(result.url)) {
-        return { ...file, content: file.visibleCode, incomplete: true };
-      }
-      return { ...file, content: await result.text() };
-    } catch {
+      const content = await scheduleRead(async transport => {
+        const result = await fetch(sameSite(file.raw), {
+          mode: 'cors', credentials: 'omit', signal: transport, cache: 'no-store',
+        });
+        checkResponse(result);
+        if (!/^https:\/\/gist(?:\.github|\.githubusercontent)\.com\//i.test(result.url)) throw uiError(t(...listing.unexpected));
+        return result.text();
+      }, { signal, timeout: 8000 });
+      return { ...file, content };
+    } catch (error) {
+      if (signal.aborted || reads.frozen) throw error;
       return { ...file, content: file.visibleCode, incomplete: true };
     }
   }
@@ -3334,16 +3533,19 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
   async function openDetail(path, hint = null, { selection = 0, hash = '', edit = false } = {}) {
     const match = path.match(gistPath);
     if (!match) return;
+    if (reads.frozen || !state.open) return;
     if (state.view === 'library') state.libraryScroll = dialog.scrollTop;
-    const requestId = ++state.detailRequest;
+    cancelDetail();
+    const requestId = state.detailRequest;
+    const controller = detailController = new AbortController();
+    const { signal } = controller;
     const item = hint || libraryItems().find(row => row.path === path);
     const owner = match[1];
     const editable = owner.toLowerCase() === login.toLowerCase();
     const sameDetail = Boolean(state.detail?.path && commentDraftKey(state.detail.path) === commentDraftKey(path));
     clearDraft();
     state.selection = selection;
-    // The host page can outlive a login change. Keep same-path data unbound until
-    // the latest detail (including any raw file reads) confirms its viewer.
+    // Keep same-path drafts unbound until all reads confirm the current detail.
     if (!sameDetail) {
       state.markdownView = false;
       clearCommentDraft();
@@ -3352,7 +3554,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     state.view = 'detail';
     render();
     try {
-      const [native, page] = await Promise.all([editable ? getNativeForm(path) : null, requestPage(path)]);
+      const [native, page] = await Promise.all([editable ? getNativeForm(path, signal) : null, requestPage(path, { signal })]);
       if (requestId !== state.detailRequest) return;
       const publicFiles = nativePageFiles(page.doc);
       let files;
@@ -3370,7 +3572,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
           return { ...entry, ...file };
         });
       } else {
-        files = await Promise.all(publicFiles.map(readPublicFile));
+        files = await Promise.all(publicFiles.map(file => readPublicFile(file, signal)));
       }
       if (requestId !== state.detailRequest) return;
       if (!files.length) throw uiError(t('GitHub 未返回可查看的文件。', 'GitHub did not return any files to display.'));
@@ -3399,9 +3601,10 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
         if (file >= 0) state.selection = file;
       }
       if (state.selection >= state.detail.files.length) state.selection = 0;
-      void readSubscription(state.detail);
+      void readSubscription(state.detail, signal);
     } catch (error) {
       if (requestId !== state.detailRequest) return;
+      controller.abort();
       state.detail = { path, error: errorMessage(error), openInEditor: edit };
     }
     if (!state.open) return;
@@ -3414,18 +3617,18 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     return state.detail;
   }
 
-  async function readSubscription(item) {
+  async function readSubscription(item, signal) {
     const fragment = item.actions.subscriptions;
     if (!fragment || fragment !== item.path + '/subscription') return;
     try {
-      const { doc } = await requestPage(fragment, { headers: { Accept: 'text/html' } });
-      if (state.detail !== item) return;
+      const { doc } = await requestPage(fragment, { signal, headers: { Accept: 'text/html' } });
       const unsubscribe = readAction(doc, item.path + '/unsubscribe');
       const subscribe = readAction(doc, item.path + '/subscribe');
       item.subscription = unsubscribe || subscribe;
       item.isSubscribed = Boolean(unsubscribe || subscribe?.querySelector('[name="id"][value="unsubscribe"]'));
-      if (state.open && state.view === 'detail') updateSubscription(item);
-    } catch {
+      if (state.open && state.detail === item && state.view === 'detail') updateSubscription(item);
+    } catch (error) {
+      if (!signal) throw error;
       // Native Gist remains the fallback if a subscription fragment is unavailable.
     }
   }
@@ -3439,23 +3642,30 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
   }
 
   async function postFormRequest({ url, body }) {
+    if (reads.frozen) throw readError('identity', t(...listing.changed));
     const response = await fetch(url, {
-      method: 'POST', body, mode: 'same-origin', credentials: 'same-origin',
+      method: 'POST', body, mode: 'same-origin', credentials: 'same-origin', cache: 'no-store',
       headers: { Accept: 'text/html' }, signal: AbortSignal.timeout(20000),
     });
-    if (!response.ok) throw uiError(t(`GitHub Gist 返回 HTTP ${response.status}。`, `GitHub Gist returned HTTP ${response.status}.`));
+    if (reads.frozen) throw readError('identity', t(...listing.changed));
+    checkResponse(response);
+    sameSite(response.url);
+    // A post-write verification must never join an older, pre-mutation GET.
+    reads.generation++;
     return response;
   }
 
   async function runAction(item, form, { message, verify } = {}) {
     if (!form || state.actionPending) return false;
     state.actionPending = true;
-    const selection = state.selection;
     try {
       await postNativeForm(form);
+      const { doc } = await requestPage(item.path);
+      const actions = articleActions(doc, item.path, item.owner);
+      if (verify && !verify({ actions })) throw uiError(t(...listing.unverified));
       if (state.detail === item) {
-        await openDetail(item.path, null, { selection });
-        if (verify && !verify(state.detail)) throw uiError(t('GitHub 返回的状态未更新，请到 GitHub 原页面确认。', 'GitHub did not reflect the change. Check the original Gist.'));
+        item.actions = actions;
+        if (state.view === 'detail') render();
       }
       inform(message || t('GitHub 已接收操作', 'GitHub received the request'));
       return true;
@@ -3471,7 +3681,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     const wasStarred = item.actions.isStarred;
     const saved = await runAction(item, item.actions.star, {
       message: wasStarred ? t('已取消收藏', 'Unstarred') : t('已收藏', 'Starred'),
-      verify: next => next.actions && next.actions.isStarred !== wasStarred,
+      verify: next => next.actions.star && next.actions.isStarred !== wasStarred,
     });
     if (saved) invalidateLibrary('starred');
     if (saved && state.scope === 'starred') void loadLibrary();
@@ -3479,9 +3689,14 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
 
   async function deleteGist(item) {
     await postNativeForm(item.actions.delete);
-    const check = await fetch(sameSite(item.path), {
-      cache: 'no-store', mode: 'same-origin', credentials: 'same-origin', signal: AbortSignal.timeout(20000),
-    });
+    const check = await scheduleRead(async signal => {
+      const response = await fetch(sameSite(item.path), {
+        cache: 'no-store', mode: 'same-origin', credentials: 'same-origin', signal,
+      });
+      if (response.status !== 404) checkResponse(response);
+      if (normalizedPathname(sameSite(response.url).pathname) !== normalizedPathname(item.path)) throw uiError(t(...listing.unexpected));
+      return response;
+    }, { timeout: 20000 });
     if (check.status !== 404) throw uiError(t('GitHub 未确认删除，请打开 GitHub 原页面检查。', 'GitHub did not confirm deletion. Check the original Gist.'));
     unfoldedCards.delete(normalizedPathname(item.path));
     invalidateLibrary();
@@ -3972,8 +4187,9 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
   // remount, but only the initiating detail may refresh, scroll or show a toast.
   async function postComment(draft) {
     const { path, viewerLogin } = state.detail;
-    const { detailRequest, selection } = state;
+    const { detailRequest } = state;
     const count = state.detail.comments.length;
+    const anchors = new Set(state.detail.comments.map(comment => comment.anchor).filter(Boolean));
     const { revision } = draft;
     state.actionPending = true;
     try {
@@ -3982,20 +4198,31 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       // Chromium retains the current event target in fetch's pending error stack.
       // Let the submit listener return before starting the network request.
       await Promise.resolve();
-      await postFormRequest(request);
+      const response = await postFormRequest(request);
+      const { doc } = await requestPage(path);
+      const comments = currentComments(doc);
+      const expected = new URL(response.url).hash.match(/^#(gistcomment-\d+)$/)?.[1];
+      const verified = comments.some((comment, index) => {
+        if (comment.author && comment.author.toLowerCase() !== viewerLogin) return false;
+        if (comment.anchor && anchors.has(comment.anchor)) return false;
+        if (expected) return comment.anchor === expected;
+        return comments.length > count && (comment.anchor || index >= count);
+      });
+      if (!verified) throw uiError(t(...listing.unverified));
       if (state.commentDraft !== draft || draft.revision !== revision || !matchesCommentDraft(draft, path, viewerLogin)) return;
-      if (draft.update) {
-        draft.body = '';
-        draft.status = null;
-      } else clearCommentDraft();
-      if (state.detailRequest !== detailRequest) return;
-      const next = await openDetail(path, null, { selection });
-      if (!next || next !== state.detail || next.viewerLogin !== viewerLogin) return;
-      inform(next.comments.length > count ? t('评论已发表', 'Comment posted') :
-        t('GitHub 返回的状态未更新，请到 GitHub 原页面确认。', 'GitHub did not reflect the change. Check the original Gist.'));
+      draft.body = '';
+      draft.status = null;
+      if (state.detailRequest !== detailRequest) {
+        if (!draft.update && !state.detail?.viewerLogin) clearCommentDraft();
+        return;
+      }
+      state.detail.comments = comments;
+      if (state.view !== 'detail') return;
+      render();
+      inform(t('评论已发表', 'Comment posted'));
       shadow.getElementById('gist-comments')?.scrollIntoView();
     } catch (error) {
-      if (state.detailRequest === detailRequest) inform(errorMessage(error));
+      if (state.detailRequest === detailRequest && state.view === 'detail') inform(errorMessage(error));
     } finally {
       state.actionPending = false;
       draft.posting = false;
@@ -4318,8 +4545,9 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
   }
 
   function newGist(fromNative = false, content = '') {
+    if (reads.frozen) return;
     if (state.view === 'library') state.libraryScroll = dialog.scrollTop;
-    state.detailRequest++;
+    cancelDetail();
     if (fromNative || state.detail?.pending) {
       state.detail = null;
       clearCommentDraft();
@@ -5092,6 +5320,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
   function displaySaveError(message) {
     state.saveError = message;
     const box = shadow.getElementById('save-error');
+    if (!box) return;
     setText(box, message);
     box.hidden = false;
     box.focus();
