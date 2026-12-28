@@ -22,6 +22,8 @@ const exhibit = '/fixture/10000';
 const exhibitDescription = 'Language exhibit #Syntax #Demo #Tools #Code #Lang #hidden';
 const created = '/fixture/20000';
 const other = '/other/30000';
+const otherTruncated = '/other/30001';
+const otherMarkdown = '/other/30002';
 const deletedHelperText = '隐藏后，可在扩展或油猴菜单中选择「显示 Gist 悬浮球」。';
 const deletedHelperPattern = /扩展或油猴菜单|extension or userscript menu/i;
 const dist = path.join(__dirname, '../dist');
@@ -94,11 +96,28 @@ async function run(mode) {
     const [key, cert] = await Promise.all([fs.readFile(keyPath), fs.readFile(certPath)]);
     const spki = new X509Certificate(cert).publicKey.export({ type: 'spki', format: 'der' });
     const certificateHash = createHash('sha256').update(spki).digest('base64');
+    const fixtureHits = [];
     fixture = https.createServer({ key, cert }, async (request, response) => {
-      const address = new URL(request.url, origin);
+      const host = (request.headers.host || '').split(':')[0].toLowerCase();
+      const address = new URL(request.url, `https://${host}`);
       const route = address.pathname;
+      fixtureHits.push({ host, route });
+      if (host === 'gist.githubusercontent.com') {
+        response.setHeader('Access-Control-Allow-Origin', '*');
+        response.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+        if (route === otherTruncated + '/raw/c00301/truncated.py') {
+          response.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' }).end('print("visible")\nprint("FULL_CDN_301")');
+        } else if (route === otherMarkdown + '/raw/c00302/notes.md') {
+          response.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' }).end('# Parity Markdown\n\n`parity-raw`');
+        } else if (route === other + '/raw/c00300/public.py') {
+          response.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' }).end('print(42)');
+        } else {
+          response.writeHead(404).end();
+        }
+        return;
+      }
       response.setHeader('Content-Type', 'text/html; charset=utf-8');
-      if (request.headers.host === 'other.test') { response.end(html('<h1>Other site</h1>')); return; }
+      if (host === 'other.test') { response.end(html('<h1>Other site</h1>')); return; }
       if (route === '/upload/policies/assets' && request.method === 'POST') {
         const body = await readForm(request);
         attachmentRequests.push(['policy', body.get('name'), body.get('content_type'), body.get('authenticity_token'),
@@ -183,11 +202,26 @@ async function run(mode) {
         response.writeHead(303, { Location: created }).end();
         return;
       }
+      if (route === other + '/raw/public.py') {
+        response.writeHead(301, { Location: 'https://gist.githubusercontent.com' + other + '/raw/c00300/public.py' }).end();
+        return;
+      }
+      if (route === otherTruncated + '/raw/truncated.py') {
+        response.writeHead(301, { Location: 'https://gist.githubusercontent.com' + otherTruncated + '/raw/c00301/truncated.py' }).end();
+        return;
+      }
+      if (route === otherMarkdown + '/raw/notes.md') {
+        response.writeHead(301, { Location: 'https://gist.githubusercontent.com' + otherMarkdown + '/raw/c00302/notes.md' }).end();
+        return;
+      }
+      response.setHeader('Content-Security-Policy', `connect-src 'self' https://${storageHost}`);
       const testList = row(exhibit, '.gitignore', exhibitDescription, '# ignore', files.length);
       if (route === '/') response.end(form('/', '', initialFile));
       else if (route === '/discover' || route === '/starred' || route === '/forked') response.end(html('<h1>Discover Gists</h1>'));
       else if (route === '/fixture') response.end(html(testList + (saved.size ? row(created, [...saved.values()][0].name, savedTitle, 'Fixture upload', saved.size) : '')));
-      else if (route === '/fixture/starred') response.end(html(row(other, 'public.py', 'Saved sample', 'print(42)')));
+      else if (route === '/fixture/starred') response.end(html(row(other, 'public.py', 'Saved sample', 'print(42)') +
+        row(otherTruncated, 'truncated.py', 'Truncated sample', 'print("visible")') +
+        row(otherMarkdown, 'notes.md', 'Markdown sample', '# Parity')));
       else if (route === '/search') response.end(html('<h2>1 gist result</h2>' + row(other, 'public.py', 'Public result', 'print(42)')));
       else if (route === exhibit) response.end(article(exhibit, exhibitDescription, files, false));
       else if (route === exhibit + '/edit') response.end(form(exhibit, exhibitDescription, files));
@@ -202,14 +236,27 @@ async function run(mode) {
       }
       else if (route === created + '/edit' && saved.size) response.end(form(created, savedTitle, [...saved.values()], isSecret ? mutationForm(created + '/make_public', 'put') : ''));
       else if (route === other) response.end(article(other, 'Public result', publicFiles, false));
-      else if (route === other + '/raw/public.py') response.writeHead(200, { 'Content-Type': 'text/plain' }).end('print(42)');
+      else if (route === otherTruncated) {
+        response.end(html(`<main class="gist-content"><div class="gisthead"></div>
+          <div class="gist-description">Truncated sample</div>
+          <div class="file"><div class="file-info"><a href="#file-0">truncated.py</a></div>
+          <a href="${otherTruncated}/raw/truncated.py">Raw</a>
+          <div class="blob-code-inner">print("visible")</div>
+          <div class="js-truncated-notice">This file has been truncated, but you can view the full file.</div></div></main>`));
+      } else if (route === otherMarkdown) {
+        response.end(html(`<main class="gist-content"><div class="gisthead"></div>
+          <div class="gist-description">Markdown sample</div>
+          <div class="file"><div class="file-info"><a href="#file-0">notes.md</a></div>
+          <a href="${otherMarkdown}/raw/notes.md">Raw</a>
+          <article class="markdown-body"><h1>Parity Markdown</h1><p>Rendered fallback</p></article></div></main>`));
+      }
       else response.writeHead(404).end();
     });
     await new Promise(resolve => fixture.listen(0, '127.0.0.1', resolve));
     browser = await chromium.launchPersistentContext(path.join(tmp, 'profile'), {
       channel: 'chromium', locale: 'zh-CN', headless: true, executablePath: process.env.GIST_CHROMIUM, viewport: { width: 1280, height: 800 },
       args: [`--load-extension=${extensionDir}`, `--disable-extensions-except=${extensionDir}`, '--no-proxy-server',
-        `--host-resolver-rules=MAP gist.github.com 127.0.0.1:${fixture.address().port}, MAP ${storageHost} 127.0.0.1:${fixture.address().port}, MAP ${imageHost} 127.0.0.1:${fixture.address().port}, MAP other.test 127.0.0.1:${fixture.address().port}, MAP * ~NOTFOUND`,
+        `--host-resolver-rules=MAP gist.github.com 127.0.0.1:${fixture.address().port}, MAP gist.githubusercontent.com 127.0.0.1:${fixture.address().port}, MAP ${storageHost} 127.0.0.1:${fixture.address().port}, MAP ${imageHost} 127.0.0.1:${fixture.address().port}, MAP other.test 127.0.0.1:${fixture.address().port}, MAP * ~NOTFOUND`,
         `--ignore-certificate-errors-spki-list=${certificateHash}`],
     });
     browser.setDefaultTimeout(9000);
@@ -234,9 +281,58 @@ async function run(mode) {
     await page.locator('#library-query').fill('fixture');
     await page.getByRole('button', { name: '搜索公开 Gist', exact: true }).click();
     await page.getByText('Public result', { exact: true }).waitFor();
+    const hitsBeforeCompleteOther = fixtureHits.length;
     await page.getByRole('button', { name: '打开 Public result', exact: true }).click();
     await page.getByRole('button', { name: 'public.py', exact: true }).waitFor();
     assert((await page.locator('.detail-source').textContent()).includes('print(42)'));
+    assert.equal(await page.locator('.editor-notice').count(), 0);
+    assert.equal(fixtureHits.slice(hitsBeforeCompleteOther).filter(hit => hit.route.includes('/raw/')).length, 0,
+      'Complete small DOM public Gist must skip Raw');
+    await page.getByRole('button', { name: '复制', exact: true }).click();
+    await page.getByText('已复制文件内容', { exact: true }).waitFor();
+    assert.equal(await page.evaluate(() => navigator.clipboard.readText()), 'print(42)');
+
+    // Verify truncated & Markdown other-user Gists load Raw via 301->CDN under CSP (and via SW in Chrome mode).
+    const pageRawUrls = [];
+    const onPageRequest = req => {
+      const url = req.url();
+      if (url.includes('/raw/') || url.startsWith('https://gist.githubusercontent.com/')) pageRawUrls.push(url);
+    };
+    page.on('request', onPageRequest);
+    if (mode === 'chrome') {
+      await service.evaluate(() => {
+        const orig = self.fetch;
+        globalThis.__paritySwFetchLog = [];
+        self.fetch = function(input, init) {
+          globalThis.__paritySwFetchLog.push(typeof input === 'string' ? input : input?.url);
+          return orig.call(this, input, init);
+        };
+        globalThis.__restoreParitySwFetch = () => { self.fetch = orig; };
+      });
+    }
+    try {
+      await page.getByRole('button', { name: '我的收藏', exact: true }).click();
+      await page.getByRole('button', { name: '打开 Truncated sample', exact: true }).click();
+      await page.locator('.detail-source').filter({ hasText: 'FULL_CDN_301' }).waitFor();
+      assert.equal(await page.locator('.editor-notice').count(), 0);
+      assert(fixtureHits.some(hit => hit.host === 'gist.githubusercontent.com' && hit.route === otherTruncated + '/raw/c00301/truncated.py'));
+      await page.getByRole('button', { name: '我的收藏', exact: true }).click();
+      await page.getByRole('button', { name: '打开 Markdown sample', exact: true }).click();
+      await page.locator('.detail-source').filter({ hasText: 'parity-raw' }).waitFor();
+      assert.equal(await page.locator('.editor-notice').count(), 0);
+      assert(fixtureHits.some(hit => hit.host === 'gist.githubusercontent.com' && hit.route === otherMarkdown + '/raw/c00302/notes.md'));
+      if (mode === 'chrome') {
+        assert.deepEqual(pageRawUrls, [], 'Chrome extension must proxy Raw through background SW, not content script');
+        const swLogged = await service.evaluate(() => [...globalThis.__paritySwFetchLog]);
+        assert(swLogged.includes(origin + otherTruncated + '/raw/truncated.py'));
+        assert(swLogged.includes(origin + otherMarkdown + '/raw/notes.md'));
+      }
+    } finally {
+      page.off('request', onPageRequest);
+      if (mode === 'chrome') {
+        await service.evaluate(() => { globalThis.__restoreParitySwFetch?.(); }).catch(() => {});
+      }
+    }
     await page.goto(origin + exhibit);
     await ball.click();
     await checkDetailTheme(page);
@@ -871,6 +967,7 @@ async function checkCompactSettings(page, width, mobile) {
     assert.equal(await compactProfile.isVisible(), false, 'Compact profile link should stay hidden at ' + width);
   }
   await topPanel.locator('[value="en"]').click();
+  await topPanel.locator('[value="en"][aria-pressed="true"]').waitFor();
   await verifyControlPanel(topPanel, { english: true, checked: true });
   await topPanel.getByRole('button', { name: 'Close control panel', exact: true }).click();
   await topPanel.waitFor({ state: 'hidden' });

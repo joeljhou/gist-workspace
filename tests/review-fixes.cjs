@@ -16,6 +16,12 @@ const files = (path, ...names) => names.map(name => {
   return `<div class="file"><div class="file-info"><a href="#file">${filename}</a></div>
     <a href="${path}/raw/${filename}">Raw</a><div class="blob-code-inner">${code}</div></div>`;
 }).join('');
+const truncatedFiles = (path, ...names) => names.map(name => {
+  const [filename, code] = Array.isArray(name) ? name : [name, '42'];
+  return `<div class="file"><div class="file-info"><a href="#file">${filename}</a></div>
+    <a href="${path}/raw/${filename}">Raw</a><div class="blob-code-inner">${code}</div>
+    <div class="js-truncated-notice">This file has been truncated, but you can view the full file.</div></div>`;
+}).join('');
 const token = '<input name="authenticity_token" value="fixture">';
 const editForm = (path, ...names) => `<form method="post" action="${path}">${token}
   <input name="gist[description]" value="My Gist"><div class="js-gist-files">${
@@ -43,7 +49,7 @@ async function fixture(browser, mount, run) {
     serve(path, new Promise(resolve => { release = resolve; }));
     return release;
   };
-  await page.route('**/*', async route => {
+  const handleRoute = async route => {
     const request = route.request();
     const url = new URL(request.url());
     const path = url.pathname + url.search;
@@ -67,7 +73,10 @@ async function fixture(browser, mount, run) {
     if (typeof reply === 'string') return route.fulfill({ contentType: 'text/html', body: html(reply) });
     if (typeof reply === 'number') return route.fulfill({ status: reply, body: 'Unavailable' });
     return route.fulfill({ status: 404, body: 'Unavailable' });
-  });
+  };
+  const swRawMatcher = url => (url.origin === origin || url.hostname === 'gist.githubusercontent.com') && url.pathname.includes('/raw/');
+  if (!mount) await page.context().route(swRawMatcher, handleRoute);
+  await page.route('**/*', handleRoute);
   const cdp = await page.context().newCDPSession(page);
   const watched = new Set();
   const escapePattern = path => path.replace(/[\\?]/g, '\\$&');
@@ -139,6 +148,7 @@ async function fixture(browser, mount, run) {
     await run({ page, serve, hold, count, calls, card, open, close, frozen, arrival, replies, watch, mount });
     assert.deepEqual(errors, []);
   } finally {
+    if (!mount) await page.context().unroute(swRawMatcher, handleRoute).catch(() => {});
     await cdp.send('Fetch.disable').catch(() => {});
     await cdp.detach().catch(() => {});
     await page.close();
@@ -356,7 +366,7 @@ async function checkRawRedirect({ page, serve, open, card, watch }) {
   const path = '/other/c0ffee';
   serve(profile, row(profile + '/aaaaa', 1));
   serve(profile + '/starred', row(path, 1, 'other.js'));
-  serve(path, files(path, 'main.js'));
+  serve(path, truncatedFiles(path, 'main.js'));
   serve(path + '/raw/main.js', { redirect: '/login' });
   await watch('/login');
   serve('/login', { contentType: 'text/html', body: html('<form>login</form>') });
@@ -576,7 +586,7 @@ async function checkRawLoginFile({ page, serve, open, card }) {
   const path = '/other/deadbeef';
   serve(profile, row(profile + '/aaaaa', 1));
   serve(profile + '/starred', row(path, 1, 'login'));
-  serve(path, files(path, 'login'));
+  serve(path, truncatedFiles(path, 'login'));
   serve(path + '/raw/login', { contentType: 'text/plain', body: 'RAW_LOGIN_FILE' });
   await open();
   await page.getByRole('button', { name: '我的收藏', exact: true }).click();
@@ -590,7 +600,7 @@ async function checkRawSessionOwner({ page, serve, open, card }) {
   const path = '/session/deadbeef';
   serve(profile, row(profile + '/aaaaa', 1));
   serve(profile + '/starred', row(path, 1, 'a.js'));
-  serve(path, files(path, 'a.js'));
+  serve(path, truncatedFiles(path, 'a.js'));
   serve(path + '/raw/a.js', { contentType: 'text/plain', body: 'RAW_SESSION_OWNER' });
   await open();
   await page.getByRole('button', { name: '我的收藏', exact: true }).click();
@@ -605,7 +615,7 @@ async function checkRawCdnCrossGist({ page, serve, open, card, watch }) {
   const cdn = 'https://gist.githubusercontent.com/evil/cafebabe99/raw/evil.js';
   serve(profile, row(profile + '/aaaaa', 1));
   serve(profile + '/starred', row(path, 1, 'a.js'));
-  serve(path, files(path, 'a.js'));
+  serve(path, truncatedFiles(path, 'a.js'));
   serve(path + '/raw/a.js', { redirect: cdn });
   await watch(cdn);
   serve('/evil/cafebabe99/raw/evil.js', { contentType: 'text/plain', body: 'HIJACKED_OTHER_GIST_ON_CDN' });

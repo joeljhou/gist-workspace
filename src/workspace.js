@@ -4223,6 +4223,36 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     return sample;
   }
 
+  const incompleteFileSelectors = [
+    '[data-truncated]',
+    '.truncated',
+    '.blob-wrapper-truncated',
+    '.js-truncated-notice',
+    '.flash',
+    '.render-container',
+    '.js-render-target',
+    '.render-notice',
+    '.render-shell',
+    '.js-blob-too-large',
+    '.blob-wrapper-embedded',
+    '.image',
+    '.binary-file',
+    '.empty-blob',
+  ].join(', ');
+  const incompleteFileNoticePattern = /\b(?:truncated|view the full file|binary file|too (?:big|large) to (?:show|display|render)|unable to (?:show|display|render))\b|can['’]t show files that are this big/i;
+
+  function hasIncompleteFileNotice(section) {
+    if (section.matches(incompleteFileSelectors) || section.querySelector(incompleteFileSelectors)) return true;
+    const ownerDoc = section.ownerDocument || document;
+    const walker = ownerDoc.createTreeWalker(section, NodeFilter.SHOW_TEXT);
+    let text = '';
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      if (node.parentElement?.closest('.blob-code, .blob-code-inner, .blob-num, .file-info')) continue;
+      text += ' ' + node.nodeValue;
+    }
+    return incompleteFileNoticePattern.test(text);
+  }
+
   function nativePageFiles(doc, { listingOnly = false } = {}) {
     return [...doc.querySelectorAll('.file:has(a[href*="/raw/"])')].map(section => {
       const link = section.querySelector('.file-info a[href^="#"]') || section.querySelector('.file-info a');
@@ -4235,15 +4265,22 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       const markdown = section.querySelector('.markdown-body');
       const rows = section.querySelectorAll('.blob-code-inner, .blob-code:not(:has(.blob-code-inner))');
       const visibleCode = Array.from(rows, row => row.textContent.replace(/\n$/, '')).join('\n');
-      return { name, anchor: link?.getAttribute('href'), raw, markdown, visibleCode };
+      const domComplete = rows.length > 0 && visibleCode.length > 0 && !markdown && !isMarkdown(name) &&
+        !hasIncompleteFileNotice(section);
+      return { name, anchor: link?.getAttribute('href'), raw, markdown, visibleCode, domComplete };
     });
   }
 
   function parseRawPath(pathname) {
-    const match = String(pathname || '').match(/^\/([^/]+)\/([a-f0-9]{5,64})\/raw\/(?:[a-f0-9]+\/)?(.+)$/i);
+    const match = String(pathname || '').match(/^\/([^/]+)\/([a-f0-9]{5,64})\/raw\/(?:[a-f0-9]+\/)?([^/]+)$/i);
     if (!match) return null;
     try {
-      return { owner: match[1].toLowerCase(), gistId: match[2].toLowerCase(), filename: decodeURIComponent(match[3]) };
+      const owner = decodeURIComponent(match[1]).toLowerCase();
+      const gistId = match[2].toLowerCase();
+      const filename = decodeURIComponent(match[3]);
+      if (!owner || owner === '.' || owner === '..' || owner.includes('/')) return null;
+      if (!filename || filename === '.' || filename === '..' || filename.includes('/')) return null;
+      return { owner, gistId, filename };
     } catch {
       return null;
     }
@@ -4251,11 +4288,11 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
 
   function expectedRawResponse(result, file) {
     const url = URL.parse(result.url);
-    if (!url || url.username || url.password) return false;
+    if (!url || url.protocol !== 'https:' || url.username || url.password || url.port) return false;
     const trusted = url.origin === location.origin ||
       /^https:\/\/gist(?:\.github|\.githubusercontent)\.com$/i.test(url.origin);
     if (!trusted) return false;
-    const type = result.headers.get('Content-Type') || '';
+    const type = result.headers?.get('Content-Type') || '';
     if (/text\/html/i.test(type)) return false;
     const expected = file.raw && URL.parse(file.raw, location.origin);
     const wanted = expected && parseRawPath(expected.pathname);
@@ -4271,10 +4308,11 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
   let detailRawSession = null;
 
   function previewPublicFile(file) {
+    const complete = (typeof file.content === 'string' && !file.incomplete) || Boolean(file.domComplete);
     return {
       ...file,
       content: typeof file.content === 'string' && !file.incomplete ? file.content : (file.visibleCode || ''),
-      incomplete: !(typeof file.content === 'string' && !file.incomplete),
+      incomplete: !complete,
       rawError: null,
       rawPending: false,
       rawQueued: false,
@@ -4287,15 +4325,14 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
 
   async function readPublicFile(file, signal, { retry = false, rank = priority.interaction } = {}) {
     try {
+      const timeout = retry ? rawRetryTimeout : rawReadTimeout;
       const content = await scheduleRead(async transport => {
-        const result = await fetch(sameSite(file.raw), {
-          mode: 'cors', credentials: 'omit', signal: transport, cache: 'no-store',
-        });
+        const result = await platform.fetchRaw(sameSite(file.raw).href, { signal: transport, timeout });
         checkResponse(result);
         if (!expectedRawResponse(result, file)) throw uiError(t(...listing.unexpected));
-        return result.text();
+        return typeof result.text === 'function' ? await result.text() : result.text;
       }, {
-        signal, rank, timeout: retry ? rawRetryTimeout : rawReadTimeout,
+        signal, rank, timeout,
         key: [login, reads.generation, 'raw', file.raw || file.name].join('|'),
       });
       return { ...file, content, incomplete: false, rawError: null, rawPending: false };
@@ -4414,7 +4451,9 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     }
     session.loadAll = session.loadAll || all;
     session.prefetchStarted = true;
-    paintDetail({ preserve: true });
+    if (pending.length || remainingRawCount(state.detail) || main.querySelector('.load-remaining-files')) {
+      paintDetail({ preserve: true });
+    }
   }
 
   async function startOtherDetailRaws(path, signal, requestId) {
@@ -4429,7 +4468,10 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
       for (const job of [...session.queue, ...session.inflight.values()]) settleRawJob(job);
       session.queue.length = 0;
     }, { once: true });
-    await enqueueDetailRaw(session, state.selection, { priority: 0, force: true });
+    const selected = state.detail?.files?.[state.selection];
+    if (selected?.raw && (selected.incomplete || !selected.domComplete)) {
+      await enqueueDetailRaw(session, state.selection, { priority: 0, force: !selected.domComplete });
+    }
     if (signal.aborted || state.detailRequest !== requestId) return;
     prefetchDetailRaws(session);
   }
@@ -5936,19 +5978,25 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     );
     bar.querySelector('.editor-tools')?.remove();
     const tools = element('div', 'editor-tools');
-    const canPreview = file.markdown || (isMarkdown(file.name) && file.content !== undefined);
+    const canPreview = Boolean(file.markdown || (isMarkdown(file.name) && file.content !== undefined));
+    const markdownFallback = Boolean(file.markdown && file.incomplete && !content);
+    const showPreview = Boolean(canPreview && (state.markdownView || markdownFallback));
     if (canPreview) {
-      const markdown = button(state.markdownView ? t('源码', 'Source') : t('预览', 'Preview'), () => {
+      const markdown = button(showPreview ? t('源码', 'Source') : t('预览', 'Preview'), () => {
+        if (markdownFallback) return;
         state.markdownView = !state.markdownView;
         renderDetailFile(editor, item);
         bar.querySelector('.markdown-toggle').focus({ preventScroll: true });
       }, 'btn ghost markdown-toggle');
-      markdown.setAttribute('aria-pressed', String(state.markdownView));
+      markdown.setAttribute('aria-pressed', String(showPreview));
+      if (markdownFallback) markdown.disabled = true;
       tools.append(markdown);
     }
     if (file.raw) tools.append(link('Raw', file.raw, 'btn ghost'));
-    if (!file.incomplete && file.content !== undefined) {
-      tools.append(button(t('复制', 'Copy'), () => copyContent(file.content), 'btn ghost'));
+    const copyable = !file.incomplete && file.content !== undefined ? file.content
+      : (file.rawError && file.visibleCode ? file.visibleCode : null);
+    if (copyable !== null) {
+      tools.append(button(t('复制', 'Copy'), () => copyContent(copyable), 'btn ghost'));
     }
     tools.append(wordWrapButton(editor));
     syncWordWrap();
@@ -5956,7 +6004,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
 
     editor.querySelector('.editor-body')?.remove();
     const body = element('div', 'editor-body');
-    if (canPreview && state.markdownView) body.append(file.markdown ? trustedMarkup(file.markdown) : markdownPreview(file.content));
+    if (showPreview) body.append(file.markdown ? trustedMarkup(file.markdown) : markdownPreview(file.content));
     else body.append(sourceBlock(content, file.name, false, language));
     if (file.rawError) {
       const notice = element('p', 'editor-notice', t(...listing.rawFailed));

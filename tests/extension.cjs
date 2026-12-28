@@ -53,21 +53,114 @@ async function run() {
   const spki = new X509Certificate(cert).publicKey.export({ type: 'spki', format: 'der' });
   const trustedFixtureKey = createHash('sha256').update(spki).digest('base64');
   const gistWrites = [];
+  const fixtureHits = [];
+  let failMdRaw = false;
+  let failCopyableRaw = false;
+  const lyraLines = Array.from({ length: 98 }, (_, i) => `ext lyra line ${i + 1}`);
+  const lyraText = lyraLines.join('\n');
+  const truncatedVisible = 'ext visible line 1\next visible line 2';
+  const truncatedFull = truncatedVisible + '\nEXT_SW_CDN_301_FULL_BODY';
+  const mdRawSource = '# Extension Markdown Raw\n\n```js\nconst extMd = 1;\n```';
+  const mdRendered = '<h1>Extension Markdown Preview</h1><p>Fallback preview stays readable</p>';
   const fixture = https.createServer({ key, cert }, (request, response) => {
-    response.setHeader('Content-Type', 'text/html; charset=utf-8');
-    if (request.headers.host === 'site-fixture.test') {
+    const host = (request.headers.host || '').split(':')[0].toLowerCase();
+    const url = new URL(request.url, `https://${host}/`);
+    fixtureHits.push({ host, pathname: url.pathname });
+    if (host === 'site-fixture.test') {
+      response.setHeader('Content-Type', 'text/html; charset=utf-8');
       response.setHeader('Content-Security-Policy', "default-src 'none'");
       response.end('<!doctype html><meta charset="utf-8"><title>Other site</title><h1>Outside GitHub</h1><button>Original control</button>' +
         (request.url === '/selection' ? '<pre id="sample">' + escapedSelection + '</pre>' : ''));
-    } else if (request.headers.host === 'gist.github.com') {
+    } else if (host === 'gist.github.com') {
       if (request.method === 'POST') gistWrites.push(request.url);
-      const url = new URL(request.url, 'https://gist.github.com/');
+      if (url.pathname === '/other/bc0003/raw/truncated.txt') {
+        response.writeHead(301, { Location: 'https://gist.githubusercontent.com/other/bc0003/raw/b003103/truncated.txt' }).end();
+        return;
+      }
+      if (url.pathname === '/other/bc0005/raw/readme.md') {
+        if (failMdRaw) {
+          response.writeHead(503, { 'Content-Type': 'text/plain' }).end('Unavailable');
+          return;
+        }
+        response.writeHead(301, { Location: 'https://gist.githubusercontent.com/other/bc0005/raw/b005105/readme.md' }).end();
+        return;
+      }
+      if (url.pathname === '/other/bc0007/raw/retryable.txt') {
+        if (failCopyableRaw) {
+          response.writeHead(503, { 'Content-Type': 'text/plain' }).end('Unavailable');
+          return;
+        }
+        response.writeHead(301, { Location: 'https://gist.githubusercontent.com/other/bc0007/raw/b007107/retryable.txt' }).end();
+        return;
+      }
+      if (url.pathname === '/other/bc0008/raw/to-login.txt') {
+        response.writeHead(302, { Location: 'https://gist.github.com/login' }).end();
+        return;
+      }
+      if (url.pathname === '/other/bc0009/raw/cross-gist.txt') {
+        response.writeHead(301, { Location: 'https://gist.githubusercontent.com/evil/cafebabe99/raw/evil.js' }).end();
+        return;
+      }
+      if (url.pathname === '/other/bc0010/raw/third-party.txt') {
+        response.writeHead(302, { Location: 'https://site-fixture.test/other/bc0010/raw/third-party.txt' }).end();
+        return;
+      }
+      if (url.pathname === '/other/bc0011/raw/html-body.txt') {
+        response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end('<html><body>HTML_NOT_RAW</body></html>');
+        return;
+      }
+      if (url.pathname === '/login') {
+        response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end('<html><body>LOGIN_SECRET</body></html>');
+        return;
+      }
+      response.setHeader('Content-Type', 'text/html; charset=utf-8');
+      response.setHeader('Content-Security-Policy', "connect-src 'self'");
       if (url.pathname === '/fixture') response.end(gistHtml + listRow);
       else if (url.pathname === '/fixture/starred') response.end(gistHtml + starredRow);
       else if (url.pathname === '/search') response.end(gistHtml + searchRow);
       else if (url.pathname === '/fixture/ac0001') response.end(detailHtml);
       else if (url.pathname === '/fixture/ac0001/edit') response.end(detailEditHtml);
-      else response.end(gistHtml);
+      else if (url.pathname === '/other/bc0003') {
+        response.end(`${gistHtml}<main class="gist-content"><div class="gisthead"></div>
+          <div class="gist-description">Truncated extension sample</div>
+          <div class="file"><div class="file-info"><a href="#file-0">truncated.txt</a></div>
+          <a href="/other/bc0003/raw/truncated.txt">Raw</a>
+          ${truncatedVisible.split('\n').map(l => `<div class="blob-code-inner">${l}</div>`).join('')}
+          <div class="js-truncated-notice">This file has been truncated, but you can view the full file.</div></div></main>`);
+      } else if (url.pathname === '/other/bc0004') {
+        response.end(`${gistHtml}<main class="gist-content"><div class="gisthead"></div>
+          <div class="gist-description">Complete small DOM sample</div>
+          <div class="file"><div class="file-info"><a href="#file-0">lyra.txt</a></div>
+          <a href="/other/bc0004/raw/lyra.txt">Raw</a>
+          ${lyraLines.map(l => `<div class="blob-code-inner">${l}</div>`).join('')}</div></main>`);
+      } else if (url.pathname === '/other/bc0005') {
+        response.end(`${gistHtml}<main class="gist-content"><div class="gisthead"></div>
+          <div class="gist-description">Markdown extension sample</div>
+          <div class="file"><div class="file-info"><a href="#file-0">readme.md</a></div>
+          <a href="/other/bc0005/raw/readme.md">Raw</a>
+          <article class="markdown-body">${mdRendered}</article></div></main>`);
+      } else if (url.pathname === '/other/bc0007') {
+        response.end(`${gistHtml}<main class="gist-content"><div class="gisthead"></div>
+          <div class="gist-description">Retryable visible fallback</div>
+          <div class="file"><div class="file-info"><a href="#file-0">retryable.txt</a></div>
+          <a href="/other/bc0007/raw/retryable.txt">Raw</a>
+          <div class="blob-code-inner">EXT_VISIBLE_FALLBACK</div>
+          <div class="js-truncated-notice">This file has been truncated, but you can view the full file.</div></div></main>`);
+      } else response.end(gistHtml);
+    } else if (host === 'gist.githubusercontent.com') {
+      response.setHeader('Access-Control-Allow-Origin', '*');
+      response.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+      if (url.pathname === '/other/bc0003/raw/b003103/truncated.txt') {
+        response.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' }).end(truncatedFull);
+      } else if (url.pathname === '/other/bc0005/raw/b005105/readme.md') {
+        response.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' }).end(mdRawSource);
+      } else if (url.pathname === '/other/bc0007/raw/b007107/retryable.txt') {
+        response.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' }).end('EXT_RETRY_RECOVERED');
+      } else if (url.pathname === '/evil/cafebabe99/raw/evil.js') {
+        response.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' }).end('HIJACKED_SECRET_BODY');
+      } else {
+        response.writeHead(404).end();
+      }
     } else {
       response.writeHead(404).end();
     }
@@ -77,7 +170,7 @@ async function run() {
   const context = await chromium.launchPersistentContext(profile, {
     executablePath: process.env.GIST_CHROMIUM, channel: 'chromium', locale: 'zh-CN', headless: true, viewport: { width: 1440, height: 860 },
     args: [`--disable-extensions-except=${extension}`, `--load-extension=${extension}`, '--no-proxy-server',
-      `--host-resolver-rules=MAP gist.github.com ${mapTo}, MAP site-fixture.test ${mapTo}, MAP * ~NOTFOUND`,
+      `--host-resolver-rules=MAP gist.github.com ${mapTo}, MAP gist.githubusercontent.com ${mapTo}, MAP site-fixture.test ${mapTo}, MAP * ~NOTFOUND`,
       `--ignore-certificate-errors-spki-list=${trustedFixtureKey}`],
   });
   try {
@@ -320,9 +413,16 @@ async function run() {
     assert.equal(another.url(), outside + '/other');
 
     await checkSelectionMenu(context, worker, editor);
+    await checkExtensionRawCspAndSecurity(context, worker, {
+      fixtureHits,
+      lyraText,
+      truncatedFull,
+      setFailMdRaw: value => { failMdRaw = value; },
+      setFailCopyableRaw: value => { failCopyableRaw = value; },
+    });
     assert.deepEqual(gistWrites, [], 'The selection action must not submit anything to GitHub');
     assert.deepEqual(errors, []);
-    console.log('PASS: live themes, locales, cross-tab updates, MV3 menus, selected text and unsaved draft protection, strict-CSP launcher, dock and tooltip styles, hover and collapse timing, keyboard navigation, drag and snap, touch long press, global hide/restore and tab routing.');
+    console.log('PASS: live themes, locales, cross-tab updates, MV3 menus, selected text and unsaved draft protection, strict-CSP launcher, dock and tooltip styles, hover and collapse timing, keyboard navigation, drag and snap, touch long press, global hide/restore, tab routing, SW Raw proxy under CSP+301, SW whitelist security and P1 UX.');
   } catch (error) {
     for (const page of context.pages()) {
       console.error(page.url(), (await page.locator('html').ariaSnapshot({ timeout: 1000 }).catch(() => '')).slice(0, 1100));
@@ -695,6 +795,142 @@ function readMenuTitle(worker) {
       chrome.contextMenus.update = update;
     }
   });
+}
+
+async function checkExtensionRawCspAndSecurity(context, worker, { fixtureHits, lyraText, truncatedFull, setFailMdRaw, setFailCopyableRaw }) {
+  await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: 'https://gist.github.com' });
+  const page = await context.newPage();
+  const pageRawRequests = [];
+  page.on('request', request => {
+    const url = request.url();
+    if (url.includes('/raw/') || url.startsWith('https://gist.githubusercontent.com/')) {
+      pageRawRequests.push(url);
+    }
+  });
+
+  await worker.evaluate(() => {
+    const origFetch = self.fetch;
+    globalThis.__swFetchLog = [];
+    self.fetch = function(input, init) {
+      globalThis.__swFetchLog.push(typeof input === 'string' ? input : input?.url);
+      return origFetch.call(this, input, init);
+    };
+    globalThis.__restoreSwFetch = () => { self.fetch = origFetch; };
+  });
+
+  try {
+    // 1. Direct SW whitelist & security checks: sender validation, invalid paths, cross-gist/login/third-party redirects, HTML rejection.
+    const senderChecks = await worker.evaluate(() => ({
+      valid: isAllowedRawSender({ tab: { id: 1 }, frameId: 0, origin: 'https://gist.github.com' }),
+      wrongOrigin: isAllowedRawSender({ tab: { id: 1 }, frameId: 0, origin: 'https://site-fixture.test' }),
+      subframe: isAllowedRawSender({ tab: { id: 1 }, frameId: 1, origin: 'https://gist.github.com' }),
+      noTab: isAllowedRawSender({ frameId: 0, origin: 'https://gist.github.com' }),
+    }));
+    assert.deepEqual(senderChecks, { valid: true, wrongOrigin: false, subframe: false, noTab: false });
+
+    const hitsBeforeInvalid = fixtureHits.length;
+    const invalidPaths = [
+      '/login',
+      '/fixture/ac0001/edit',
+      '//site-fixture.test/other/bc0003/raw/truncated.txt',
+      'https://gist.githubusercontent.com/other/bc0003/raw/truncated.txt',
+      'http://gist.github.com/other/bc0003/raw/truncated.txt',
+      '/other/bc0003/raw/../edit',
+      '/other/bc0003/raw/..%2Fedit',
+      '/other/bc0003/raw/truncated.txt?extra=1',
+      '/other/bc0003/raw/truncated.txt#frag',
+      '\\evil\\path',
+    ];
+    for (const badPath of invalidPaths) {
+      const result = await worker.evaluate(path => handleFetchRaw({ path, requestId: 'bad-' + path }, 1), badPath);
+      assert.deepEqual(result, { error: 'invalid' }, `Background must reject invalid raw path: ${badPath}`);
+    }
+    assert.equal(fixtureHits.length, hitsBeforeInvalid, 'Invalid raw paths must not trigger any network request');
+
+    for (const [badRawPath, label] of [
+      ['/other/bc0008/raw/to-login.txt', 'redirect to /login'],
+      ['/other/bc0009/raw/cross-gist.txt', 'cross-gist CDN redirect'],
+      ['/other/bc0010/raw/third-party.txt', 'third-party redirect'],
+      ['/other/bc0011/raw/html-body.txt', 'HTML response on raw URL'],
+    ]) {
+      const result = await worker.evaluate(path => handleFetchRaw({ path, requestId: 'sec-' + path }, 1), badRawPath);
+      assert.deepEqual(result, { error: 'unexpected' }, `Background must reject ${label}`);
+      assert.equal('text' in result, false, `Rejected ${label} must not leak body text`);
+    }
+
+    // 2. Real CSP + 301 redirect through SW channel (and NOT content script).
+    await page.goto('https://gist.github.com/other/bc0003');
+    const pageFetchBlocked = await page.evaluate(async () => {
+      try {
+        await fetch('https://gist.github.com/other/bc0003/raw/truncated.txt', {
+          mode: 'cors', credentials: 'omit', cache: 'no-store',
+        });
+        return false;
+      } catch {
+        return true;
+      }
+    });
+    assert.equal(pageFetchBlocked, true, 'Page fetch following 301 to gist.githubusercontent.com must be blocked by CSP');
+    pageRawRequests.length = 0;
+    await worker.evaluate(() => { globalThis.__swFetchLog.length = 0; });
+
+    await page.getByRole('button', { name: launchLabel, exact: true }).click();
+    await page.locator('.detail-source').filter({ hasText: 'EXT_SW_CDN_301_FULL_BODY' }).waitFor();
+    assert.equal(await page.locator('.editor-notice').count(), 0);
+    assert.deepEqual(pageRawRequests, [], 'Extension content script must NOT fetch Raw directly');
+    const swUrls = await worker.evaluate(() => [...globalThis.__swFetchLog]);
+    assert(swUrls.includes('https://gist.github.com/other/bc0003/raw/truncated.txt'), 'Extension Raw fetch must go through background SW');
+    assert(fixtureHits.some(hit => hit.host === 'gist.githubusercontent.com' && hit.pathname === '/other/bc0003/raw/b003103/truncated.txt'));
+    await page.getByRole('button', { name: '复制', exact: true }).click();
+    await page.getByText('已复制文件内容', { exact: true }).waitFor();
+    assert.equal(await page.evaluate(() => navigator.clipboard.readText()), truncatedFull);
+
+    // 3. P1: Small complete DOM text file (lyra.txt, 98 lines) skips Raw completely, copyable, no error.
+    await worker.evaluate(() => { globalThis.__swFetchLog.length = 0; });
+    pageRawRequests.length = 0;
+    const hitsBeforeLyra = fixtureHits.length;
+    await page.goto('https://gist.github.com/other/bc0004');
+    await page.getByRole('button', { name: launchLabel, exact: true }).click();
+    await page.locator('.detail-source').filter({ hasText: 'ext lyra line 98' }).waitFor();
+    await page.waitForTimeout(200);
+    assert.equal(await page.locator('.editor-notice').count(), 0);
+    assert.deepEqual(await worker.evaluate(() => [...globalThis.__swFetchLog]), [], 'Complete DOM text file must skip SW Raw fetch');
+    assert.deepEqual(pageRawRequests, []);
+    assert.equal(fixtureHits.slice(hitsBeforeLyra).filter(hit => hit.pathname.includes('/raw/')).length, 0);
+    await page.getByRole('button', { name: '复制', exact: true }).click();
+    await page.getByText('已复制文件内容', { exact: true }).waitFor();
+    assert.equal(await page.evaluate(() => navigator.clipboard.readText()), lyraText);
+
+    // 4. P1: Markdown Gist (only .markdown-body) stays readable when Raw fails, recovers source via SW on Retry.
+    setFailMdRaw(true);
+    await page.goto('https://gist.github.com/other/bc0005');
+    await page.getByRole('button', { name: launchLabel, exact: true }).click();
+    await page.locator('.retry-raw').waitFor();
+    await page.locator('.editor-body').filter({ hasText: 'Extension Markdown Preview' }).waitFor();
+    setFailMdRaw(false);
+    await worker.evaluate(() => { globalThis.__swFetchLog.length = 0; });
+    await page.locator('.retry-raw').click();
+    await page.locator('.detail-source').filter({ hasText: 'const extMd = 1;' }).waitFor();
+    assert.equal(await page.locator('.retry-raw').count(), 0);
+    assert((await worker.evaluate(() => [...globalThis.__swFetchLog])).includes('https://gist.github.com/other/bc0005/raw/readme.md'));
+
+    // 5. P1: Raw failure with visibleCode still allows Copy and Retry recovers via SW.
+    setFailCopyableRaw(true);
+    await page.goto('https://gist.github.com/other/bc0007');
+    await page.getByRole('button', { name: launchLabel, exact: true }).click();
+    await page.locator('.retry-raw').waitFor();
+    assert.match(await page.locator('.detail-source').textContent(), /EXT_VISIBLE_FALLBACK/);
+    await page.getByRole('button', { name: '复制', exact: true }).click();
+    await page.getByText('已复制文件内容', { exact: true }).waitFor();
+    assert.equal(await page.evaluate(() => navigator.clipboard.readText()), 'EXT_VISIBLE_FALLBACK');
+    setFailCopyableRaw(false);
+    await page.locator('.retry-raw').click();
+    await page.locator('.detail-source').filter({ hasText: 'EXT_RETRY_RECOVERED' }).waitFor();
+    assert.equal(await page.locator('.retry-raw').count(), 0);
+  } finally {
+    await worker.evaluate(() => { globalThis.__restoreSwFetch?.(); }).catch(() => {});
+    await page.close();
+  }
 }
 
 run().catch(error => { console.error(error); process.exitCode = 1; });

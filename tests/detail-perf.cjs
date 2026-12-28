@@ -15,6 +15,12 @@ const files = (path, ...names) => names.map(name => {
   return `<div class="file"><div class="file-info"><a href="#file-${filename}">${filename}</a></div>
     <a href="${path}/raw/${filename}">Raw</a><div class="blob-code-inner">${code}</div></div>`;
 }).join('');
+const truncatedFiles = (path, ...names) => names.map(name => {
+  const [filename, code] = Array.isArray(name) ? name : [name, '42'];
+  return `<div class="file"><div class="file-info"><a href="#file-${filename}">${filename}</a></div>
+    <a href="${path}/raw/${filename}">Raw</a><div class="blob-code-inner">${code}</div>
+    <div class="js-truncated-notice">This file has been truncated, but you can view the full file.</div></div>`;
+}).join('');
 const token = '<input name="authenticity_token" value="fixture">';
 const editForm = (path, description, ...names) => `<form method="post" action="${path}">${token}
   <input name="gist[description]" value="${description}"><div class="js-gist-files">${
@@ -42,7 +48,7 @@ async function fixture(browser, mount, run) {
     serve(path, new Promise(resolve => { release = resolve; }));
     return release;
   };
-  await page.route('**/*', async route => {
+  const handleRoute = async route => {
     const request = route.request();
     const url = new URL(request.url());
     const path = url.pathname + url.search;
@@ -55,7 +61,10 @@ async function fixture(browser, mount, run) {
     if (typeof reply === 'string') return route.fulfill({ contentType: 'text/html', body: html(reply) });
     if (typeof reply === 'number') return route.fulfill({ status: reply, body: 'Unavailable' });
     return route.fulfill({ status: 404, body: 'Unavailable' });
-  });
+  };
+  const swRawMatcher = url => (url.origin === origin || url.hostname === 'gist.githubusercontent.com') && url.pathname.includes('/raw/');
+  if (!mount) await page.context().route(swRawMatcher, handleRoute);
+  await page.route('**/*', handleRoute);
   const card = path => page.locator(`.card[data-path="${path}"]`);
   const open = () => page.locator('.gw-main[aria-pressed="false"]').click();
   const close = () => page.locator('.gw-main[aria-pressed="true"]').click();
@@ -65,6 +74,7 @@ async function fixture(browser, mount, run) {
     await run({ page, serve, hold, count, calls, card, open, close, arrivals, mount });
     assert.deepEqual(errors, []);
   } finally {
+    if (!mount) await page.context().unroute(swRawMatcher, handleRoute).catch(() => {});
     await page.close();
   }
 }
@@ -276,7 +286,7 @@ async function openOther({ page, serve, open, path, count }) {
 async function checkOtherRawPriority({ page, serve, hold, open, calls }) {
   const path = '/other/c0ffee12';
   const names = Array.from({ length: 12 }, (_, index) => 'f' + index + '.js');
-  serve(path, files(path, ...names.map(name => [name, 'VISIBLE_' + name])) + commentForm(path));
+  serve(path, truncatedFiles(path, ...names.map(name => [name, 'VISIBLE_' + name])) + commentForm(path));
   const releases = new Map(names.map(name => [name, hold(path + '/raw/' + name)]));
   await openOther({ page, serve, open, path, count: 12 });
   await page.locator('.detail-editor').waitFor();
@@ -328,7 +338,7 @@ async function checkOtherRawPriority({ page, serve, hold, open, calls }) {
 async function checkOtherRawFiftyTwo({ page, serve, hold, open, calls }) {
   const path = '/other/c0ffee52';
   const names = Array.from({ length: 52 }, (_, index) => 'g' + index + '.js');
-  serve(path, files(path, ...names.map(name => [name, 'VISIBLE_' + name])));
+  serve(path, truncatedFiles(path, ...names.map(name => [name, 'VISIBLE_' + name])));
   const releases = names.map(name => hold(path + '/raw/' + name));
   await openOther({ page, serve, open, path, count: 52 });
   await page.locator('.detail-editor').waitFor();
@@ -364,7 +374,7 @@ async function checkOtherRawFiftyTwo({ page, serve, hold, open, calls }) {
 async function checkOtherRawHash({ page, serve, hold, open, calls, mount }) {
   const path = '/other/c0ffeeaa';
   serve(profile, row(profile + '/aaaaa', 1));
-  serve(path, files(path, ['a.js', 'VISIBLE_A'], ['b.js', 'VISIBLE_B'], ['c.js', 'VISIBLE_C']));
+  serve(path, truncatedFiles(path, ['a.js', 'VISIBLE_A'], ['b.js', 'VISIBLE_B'], ['c.js', 'VISIBLE_C']));
   hold(path + '/raw/a.js');
   const releaseB = hold(path + '/raw/b.js');
   hold(path + '/raw/c.js');
@@ -380,12 +390,13 @@ async function checkOtherRawHash({ page, serve, hold, open, calls, mount }) {
 
 async function checkOtherRawRetry({ page, serve, open, calls }) {
   const path = '/other/c0ffeeff';
-  serve(path, files(path, ['main.js', 'VISIBLE_MAIN'], ['next.js', 'VISIBLE_NEXT']));
+  serve(path, truncatedFiles(path, ['main.js', 'VISIBLE_MAIN'], ['next.js', 'VISIBLE_NEXT']));
   serve(path + '/raw/main.js', 503);
   serve(path + '/raw/next.js', { contentType: 'text/plain', body: 'RAW_NEXT' });
   await openOther({ page, serve, open, path, count: 2 });
   await page.locator('.retry-raw').waitFor();
   assert.match(await page.locator('.detail-source').textContent(), /VISIBLE_MAIN/);
+  await page.getByRole('button', { name: '复制', exact: true }).waitFor();
   serve(path + '/raw/main.js', { contentType: 'text/plain', body: 'RAW_MAIN' });
   await page.locator('.retry-raw').click();
   await page.locator('.detail-source').filter({ hasText: 'RAW_MAIN' }).waitFor();
@@ -396,7 +407,7 @@ async function checkOtherRawRetry({ page, serve, open, calls }) {
 async function checkOtherRawAbort({ page, serve, hold, open, calls }) {
   const path = '/other/c0ffeeab';
   const names = ['a.js', 'b.js', 'c.js'];
-  serve(path, files(path, ...names.map(name => [name, 'VISIBLE_' + name])));
+  serve(path, truncatedFiles(path, ...names.map(name => [name, 'VISIBLE_' + name])));
   const releases = names.map(name => hold(path + '/raw/' + name));
   await openOther({ page, serve, open, path, count: 3 });
   await page.locator('.detail-editor').waitFor();

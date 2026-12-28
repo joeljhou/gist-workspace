@@ -19,6 +19,14 @@ module.exports = async function checkCommentRaces(browser, mount) {
   let viewer = 'alice';
   page.on('pageerror', error => errors.push(error.message));
 
+  const swRawHandler = async route => {
+    const delay = delays.get(raw);
+    delays.delete(raw);
+    const status = delay ? await delay : 200;
+    if (status !== 200) return route.fulfill({ status, body: 'Rejected' }).catch(() => {});
+    return route.fulfill({ contentType: 'text/plain', body: '42' }).catch(() => {});
+  };
+  if (!mount) await page.context().route(origin + raw, swRawHandler);
   await page.route('**/*', async route => {
     const request = route.request();
     const path = new URL(request.url()).pathname;
@@ -166,8 +174,9 @@ module.exports = async function checkCommentRaces(browser, mount) {
     await close();
     let releaseRaw;
     delays.set(raw, new Promise(resolve => { releaseRaw = resolve; }));
-    const failedRaw = page.waitForEvent('requestfailed', request => request.url() === origin + raw);
-    await Promise.all([page.waitForRequest(origin + raw), open()]);
+    const rawScope = mount ? page : page.context();
+    const failedRaw = rawScope.waitForEvent('requestfailed', request => request.url() === origin + raw);
+    await Promise.all([rawScope.waitForEvent('request', request => request.url() === origin + raw), open()]);
     await page.locator('.detail-editor').waitFor();
     await close();
     assert.match((await failedRaw).failure().errorText, /ABORTED/);
@@ -298,6 +307,7 @@ module.exports = async function checkCommentRaces(browser, mount) {
       'Original text', 'Same text', 'Recreated', 'Original path', 'Alice post']);
     assert.deepEqual(errors, []);
   } finally {
+    if (!mount) await page.context().unroute(origin + raw, swRawHandler).catch(() => {});
     await page.close();
   }
 };
