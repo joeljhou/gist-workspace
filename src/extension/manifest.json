@@ -10,6 +10,10 @@
     "contextMenus",
     "storage"
   ],
+  "host_permissions": [
+    "https://gist.github.com/*",
+    "https://gist.githubusercontent.com/*"
+  ],
   "background": {
     "service_worker": "background.js"
   },

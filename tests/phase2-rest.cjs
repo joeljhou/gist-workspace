@@ -17,6 +17,12 @@ const files = (path, ...names) => names.map(name => {
   return `<div class="file"><div class="file-info"><a href="#file-${filename}">${filename}</a></div>
     <a href="${path}/raw/${filename}">Raw</a><div class="blob-code-inner">${code}</div></div>`;
 }).join('');
+const truncatedFiles = (path, ...names) => names.map(name => {
+  const [filename, code] = Array.isArray(name) ? name : [name, '42'];
+  return `<div class="file"><div class="file-info"><a href="#file-${filename}">${filename}</a></div>
+    <a href="${path}/raw/${filename}">Raw</a><div class="blob-code-inner">${code}</div>
+    <div class="js-truncated-notice">This file has been truncated, but you can view the full file.</div></div>`;
+}).join('');
 const token = '<input name="authenticity_token" value="fixture">';
 const editForm = (path, description, ...names) => `<form method="post" action="${path}">${token}
   <input name="gist[description]" value="${description}"><div class="js-gist-files">${
@@ -35,7 +41,8 @@ const commentForm = path => `<form method="post" action="${path}/comments">${tok
 const shaFiles = (path, sha, ...names) => names.map(name => {
   const [filename, code] = Array.isArray(name) ? name : [name, '42'];
   return `<div class="file"><div class="file-info"><a href="#file-${filename}">${filename}</a></div>
-    <a href="${path}/raw/${sha}/${filename}">Raw</a><div class="blob-code-inner">${code}</div></div>`;
+    <a href="${path}/raw/${sha}/${filename}">Raw</a><div class="blob-code-inner">${code}</div>
+    <div class="js-truncated-notice">This file has been truncated, but you can view the full file.</div></div>`;
 }).join('');
 
 async function fixture(browser, mount, run, { host = '', start = profile } = {}) {
@@ -53,7 +60,7 @@ async function fixture(browser, mount, run, { host = '', start = profile } = {})
     serve(path, new Promise(resolve => { release = resolve; }));
     return release;
   };
-  await page.route('**/*', async route => {
+  const handleRoute = async route => {
     const request = route.request();
     const url = new URL(request.url());
     const path = url.pathname + url.search;
@@ -74,7 +81,10 @@ async function fixture(browser, mount, run, { host = '', start = profile } = {})
     if (typeof reply === 'string') return route.fulfill({ contentType: 'text/html', body: html(reply) });
     if (typeof reply === 'number') return route.fulfill({ status: reply, body: 'Unavailable' });
     return route.fulfill({ status: 404, body: 'Unavailable' });
-  });
+  };
+  const swRawMatcher = url => (url.origin === origin || url.hostname === 'gist.githubusercontent.com') && url.pathname.includes('/raw/');
+  if (!mount) await page.context().route(swRawMatcher, handleRoute);
+  await page.route('**/*', handleRoute);
   const card = path => page.locator(`.card[data-path="${path}"]`);
   const open = () => page.locator('.gw-main[aria-pressed="false"]').click();
   const close = () => page.locator('.gw-main[aria-pressed="true"]').click();
@@ -87,6 +97,7 @@ async function fixture(browser, mount, run, { host = '', start = profile } = {})
     await run({ page, serve, hold, count, calls, card, open, close, arrivals, arrival });
     assert.deepEqual(errors, []);
   } finally {
+    if (!mount) await page.context().unroute(swRawMatcher, handleRoute).catch(() => {});
     await page.close();
   }
 }
@@ -557,7 +568,7 @@ async function checkEditGistShrinkFiles({ page, serve, hold, open, card }) {
 
 async function checkBackgroundRawKeepsCommentFocus({ page, serve, hold, open }) {
   const path = '/other/c0ffee12';
-  serve(path, files(path, ['f0.js', 'VISIBLE_0'], ['f1.js', 'VISIBLE_1'], ['f2.js', 'VISIBLE_2']) + commentForm(path));
+  serve(path, truncatedFiles(path, ['f0.js', 'VISIBLE_0'], ['f1.js', 'VISIBLE_1'], ['f2.js', 'VISIBLE_2']) + commentForm(path));
   serve(path + '/raw/f0.js', { contentType: 'text/plain', body: 'RAW_0' });
   const releaseOne = hold(path + '/raw/f1.js');
   const releaseTwo = hold(path + '/raw/f2.js');
@@ -646,7 +657,7 @@ async function checkOtherCacheRawSha({ page, serve, open, close, count }) {
 
 async function checkFailedRawRemainingCount({ page, serve, open }) {
   const path = '/other/c0ffee12';
-  serve(path, files(path, ['f0.js', 'VISIBLE_0'], ['f1.js', 'VISIBLE_1']));
+  serve(path, truncatedFiles(path, ['f0.js', 'VISIBLE_0'], ['f1.js', 'VISIBLE_1']));
   serve(path + '/raw/f0.js', { contentType: 'text/plain', body: 'RAW_0' });
   serve(path + '/raw/f1.js', 503);
   await open();

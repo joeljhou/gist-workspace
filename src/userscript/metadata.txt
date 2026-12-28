@@ -22,5 +22,8 @@
 // @grant        GM_listValues
 // @grant        GM_addValueChangeListener
 // @grant        GM_openInTab
+// @grant        GM_xmlhttpRequest
+// @connect      gist.github.com
+// @connect      gist.githubusercontent.com
 // @run-at       document-idle
 // ==/UserScript==

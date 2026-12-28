@@ -1,4 +1,9 @@
 const assert = require('node:assert/strict');
+const fs = require('node:fs/promises');
+const https = require('node:https');
+const { createHash, X509Certificate } = require('node:crypto');
+const { execFileSync } = require('node:child_process');
+const os = require('node:os');
 const path = require('node:path');
 const { chromium } = require(process.env.GIST_PLAYWRIGHT || 'playwright');
 const checkCommentRaces = require('./comment-races.cjs');
@@ -19,6 +24,8 @@ function mockUserscriptManager(initialEntries = []) {
   const store = new Map(initialEntries);
   const commands = new Map();
   let index = 0;
+  let xhrCounter = 0;
+  window.__gmXhrLog = [];
   window.GM_registerMenuCommand = (name, run) => {
     commands.set(++index, { name, run });
     return index;
@@ -38,6 +45,97 @@ function mockUserscriptManager(initialEntries = []) {
   };
   window.menu = () => [...commands.values()];
   window.GM_openInTab = url => { window.openedUrl = url; };
+  window.GM_xmlhttpRequest = details => {
+    const id = ++xhrCounter;
+    const entry = {
+      id,
+      url: details.url,
+      method: details.method || 'GET',
+      anonymous: Boolean(details.anonymous),
+      timeout: details.timeout || 0,
+      aborted: false,
+    };
+    window.__gmXhrLog.push(entry);
+    let settled = false;
+    let timer = null;
+    const controller = new AbortController();
+    const stopTimer = () => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    };
+    const abort = () => {
+      if (settled) return;
+      settled = true;
+      entry.aborted = true;
+      stopTimer();
+      controller.abort();
+      if (typeof window.__gmXhrAbort === 'function') {
+        void Promise.resolve(window.__gmXhrAbort(id)).catch(() => {});
+      }
+      details.onabort?.();
+    };
+    if (details.timeout > 0) {
+      timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        controller.abort();
+        if (typeof window.__gmXhrAbort === 'function') {
+          void Promise.resolve(window.__gmXhrAbort(id)).catch(() => {});
+        }
+        details.ontimeout?.();
+      }, details.timeout);
+    }
+    const deliver = result => {
+      if (settled) return;
+      settled = true;
+      stopTimer();
+      if (!result || result.error === 'denied' || result.error === 'network') {
+        details.onerror?.(result || { error: 'network' });
+      } else if (result.error === 'timeout') {
+        details.ontimeout?.();
+      } else if (result.error === 'aborted') {
+        details.onabort?.();
+      } else {
+        details.onload?.({
+          status: result.status,
+          finalUrl: result.finalUrl || details.url,
+          responseHeaders: result.responseHeaders || '',
+          responseText: result.responseText ?? '',
+        });
+      }
+    };
+    if (typeof window.__gmXhrHost === 'function') {
+      void Promise.resolve(window.__gmXhrHost({
+        id,
+        url: details.url,
+        method: details.method || 'GET',
+        anonymous: Boolean(details.anonymous),
+        timeout: details.timeout || 0,
+      })).then(deliver, () => deliver({ error: 'network' }));
+      return { abort };
+    }
+    fetch(details.url, {
+      method: details.method || 'GET',
+      credentials: details.anonymous ? 'omit' : 'include',
+      redirect: 'follow',
+      cache: details.nocache ? 'no-store' : 'default',
+      signal: controller.signal,
+    }).then(async response => {
+      const responseText = await response.text();
+      const responseHeaders = [...response.headers.entries()].map(([k, v]) => `${k}: ${v}`).join('\r\n');
+      deliver({
+        status: response.status,
+        finalUrl: response.url || details.url,
+        responseHeaders,
+        responseText,
+      });
+    }).catch(() => {
+      deliver({ error: 'network' });
+    });
+    return { abort };
+  };
 }
 
 async function verifyControlPanel(panel, { english, checked }) {
@@ -395,6 +493,7 @@ async function run() {
 
     assert.deepEqual(errors, []);
     await checkCommentDraftLifecycle(browser);
+    await checkUserscriptRawCspAndP1();
     await checkCommentRaces(browser, page => mountUserscript(page, [['locale', 'zh-CN']]));
     await checkListing(browser, page => mountUserscript(page, [['locale', 'zh-CN']]));
     await checkReviewFixes(browser, page => mountUserscript(page, [['locale', 'zh-CN']]));
@@ -403,7 +502,7 @@ async function run() {
     await checkPhase3Startup(browser, page => mountUserscript(page, [['locale', 'zh-CN']]));
     await checkPhase3Editor(browser, page => mountUserscript(page, [['locale', 'zh-CN']]));
     await checkPhase3Comments(browser, page => mountUserscript(page, [['locale', 'zh-CN']]));
-    console.log('PASS userscript: English detection, GM menu updates, unified control panel, orb visibility sync, draft fidelity, live confirmation, native title restoration, comment draft lifecycle/GC and bidirectional URL routing.');
+    console.log('PASS userscript: English detection, GM menu updates, unified control panel, orb visibility sync, draft fidelity, live confirmation, native title restoration, comment draft lifecycle/GC, real CSP+301 GM_xmlhttpRequest Raw/P1 and bidirectional URL routing.');
   } finally {
     await browser.close();
   }
@@ -707,6 +806,378 @@ async function checkCommentDraftLifecycle(browser) {
     assert.deepEqual(errors, []);
   } finally {
     await page.close();
+  }
+}
+
+async function checkUserscriptRawCspAndP1() {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'gist-userscript-csp-'));
+  const keyPath = path.join(tmp, 'key.pem');
+  const certPath = path.join(tmp, 'cert.pem');
+  execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '2', '-subj', '/CN=Gist userscript CSP fixture',
+    '-keyout', keyPath, '-out', certPath], { stdio: 'ignore' });
+  const [key, cert] = await Promise.all([fs.readFile(keyPath), fs.readFile(certPath)]);
+  const spki = new X509Certificate(cert).publicKey.export({ type: 'spki', format: 'der' });
+  const certHash = createHash('sha256').update(spki).digest('base64');
+
+  const lyraLines = Array.from({ length: 98 }, (_, i) => `lyra line ${i + 1}`);
+  const lyraText = lyraLines.join('\n');
+  const truncatedVisible = 'truncated visible part line 1\ntruncated visible part line 2';
+  const truncatedFull = truncatedVisible + '\nFULL_RAW_FROM_CDN_301_LINE_3';
+  const markdownSource = '# Markdown Raw Title\n\n```js\nconst fromRaw = 42;\n```';
+  const markdownRendered = '<h1>Markdown Rendered Fallback</h1><p>Readable preview before Raw arrives</p>';
+
+  const serverHits = [];
+  let mdRawGate = null;
+  let mdRawShouldFail = false;
+  let abortGate = null;
+  let denyConnect = false;
+  let forceTimeout = false;
+
+  const doc = body => `<!doctype html><meta charset="utf-8"><meta name="user-login" content="tester"><title>CSP Fixture</title><body>${body}</body>`;
+  const starredList = doc(`
+    <div class="gist-snippet"><div class="gist-snippet-meta"><a href="/other/aa0001"><strong class="css-truncate-target">truncated.txt</strong></a><p class="f6 color-fg-muted">Truncated CSP sample</p></div></div>
+    <div class="gist-snippet"><div class="gist-snippet-meta"><a href="/other/aa0002"><strong class="css-truncate-target">notes.md</strong></a><p class="f6 color-fg-muted">Markdown CSP sample</p></div></div>
+    <div class="gist-snippet"><div class="gist-snippet-meta"><a href="/other/aa0003"><strong class="css-truncate-target">lyra.txt</strong></a><p class="f6 color-fg-muted">Complete DOM sample</p></div></div>
+    <div class="gist-snippet"><div class="gist-snippet-meta"><a href="/other/aa0004"><strong class="css-truncate-target">denied.txt</strong></a><p class="f6 color-fg-muted">Denied connect sample</p></div></div>
+    <div class="gist-snippet"><div class="gist-snippet-meta"><a href="/other/aa0005"><strong class="css-truncate-target">abort.txt</strong></a><p class="f6 color-fg-muted">Abort sample</p></div></div>
+    <div class="gist-snippet"><div class="gist-snippet-meta"><a href="/other/aa0006"><strong class="css-truncate-target">bad-login.txt</strong></a><p class="f6 color-fg-muted">Redirect login sample</p></div></div>
+    <div class="gist-snippet"><div class="gist-snippet-meta"><a href="/other/aa0007"><strong class="css-truncate-target">bad-cross.txt</strong></a><p class="f6 color-fg-muted">Redirect cross-gist sample</p></div></div>
+    <div class="gist-snippet"><div class="gist-snippet-meta"><a href="/other/aa0008"><strong class="css-truncate-target">bad-html.txt</strong></a><p class="f6 color-fg-muted">HTML raw sample</p></div></div>
+  `);
+
+  const fixture = https.createServer({ key, cert }, async (req, res) => {
+    const host = (req.headers.host || '').split(':')[0].toLowerCase();
+    const url = new URL(req.url, `https://${host}`);
+    serverHits.push({ host, pathname: url.pathname });
+
+    if (host === 'gist.github.com') {
+      if (url.pathname === '/other/aa0001/raw/truncated.txt') {
+        res.writeHead(301, { Location: 'https://gist.githubusercontent.com/other/aa0001/raw/a001001/truncated.txt' }).end();
+        return;
+      }
+      if (url.pathname === '/other/aa0002/raw/notes.md') {
+        if (mdRawGate) {
+          const gate = mdRawGate;
+          mdRawGate = null;
+          await gate.promise;
+        }
+        if (mdRawShouldFail) {
+          res.writeHead(503, { 'Content-Type': 'text/plain' }).end('Service Unavailable');
+          return;
+        }
+        res.writeHead(301, { Location: 'https://gist.githubusercontent.com/other/aa0002/raw/a002002/notes.md' }).end();
+        return;
+      }
+      if (url.pathname === '/other/aa0004/raw/denied.txt') {
+        res.writeHead(302, { Location: 'https://gist.githubusercontent.com/other/aa0004/raw/a004004/denied.txt' }).end();
+        return;
+      }
+      if (url.pathname === '/other/aa0005/raw/abort.txt') {
+        if (abortGate) {
+          const gate = abortGate;
+          abortGate = null;
+          await gate.promise;
+        }
+        res.writeHead(301, { Location: 'https://gist.githubusercontent.com/other/aa0005/raw/a005005/abort.txt' }).end();
+        return;
+      }
+      if (url.pathname === '/other/aa0006/raw/bad-login.txt') {
+        res.writeHead(302, { Location: 'https://gist.github.com/login' }).end();
+        return;
+      }
+      if (url.pathname === '/other/aa0007/raw/bad-cross.txt') {
+        res.writeHead(301, { Location: 'https://gist.githubusercontent.com/evil/cafebabe99/raw/evil.js' }).end();
+        return;
+      }
+      if (url.pathname === '/other/aa0008/raw/bad-html.txt') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end('<html><body>not raw</body></html>');
+        return;
+      }
+      if (url.pathname === '/login') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end('<html><body>LOGIN_PAGE_SECRET</body></html>');
+        return;
+      }
+
+      // Real GitHub CSP: connect-src 'self' explicitly omits gist.githubusercontent.com.
+      res.setHeader('Content-Security-Policy', "connect-src 'self'");
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      if (url.pathname === '/tester') {
+        res.end(doc(''));
+      } else if (url.pathname === '/tester/starred') {
+        res.end(starredList);
+      } else if (url.pathname === '/other/aa0001') {
+        res.end(doc(`<main class="gist-content"><div class="gisthead"></div><div class="gist-description">Truncated CSP sample</div>
+          <div class="file"><div class="file-info"><a href="#file-0">truncated.txt</a></div>
+          <a href="/other/aa0001/raw/truncated.txt">Raw</a>
+          ${truncatedVisible.split('\n').map(l => `<div class="blob-code-inner">${l}</div>`).join('')}
+          <div class="js-truncated-notice">This file has been truncated, but you can view the full file.</div></div></main>`));
+      } else if (url.pathname === '/other/aa0002') {
+        res.end(doc(`<main class="gist-content"><div class="gisthead"></div><div class="gist-description">Markdown CSP sample</div>
+          <div class="file"><div class="file-info"><a href="#file-0">notes.md</a></div>
+          <a href="/other/aa0002/raw/notes.md">Raw</a>
+          <article class="markdown-body">${markdownRendered}</article></div></main>`));
+      } else if (url.pathname === '/other/aa0003') {
+        res.end(doc(`<main class="gist-content"><div class="gisthead"></div><div class="gist-description">Complete DOM sample</div>
+          <div class="file"><div class="file-info"><a href="#file-0">lyra.txt</a></div>
+          <a href="/other/aa0003/raw/lyra.txt">Raw</a>
+          ${lyraLines.map(l => `<div class="blob-code-inner">${l}</div>`).join('')}</div></main>`));
+      } else if (url.pathname === '/other/aa0004') {
+        res.end(doc(`<main class="gist-content"><div class="gisthead"></div><div class="gist-description">Denied connect sample</div>
+          <div class="file"><div class="file-info"><a href="#file-0">denied.txt</a></div>
+          <a href="/other/aa0004/raw/denied.txt">Raw</a>
+          <div class="blob-code-inner">VISIBLE_FALLBACK_COPYABLE</div>
+          <div class="js-truncated-notice">This file has been truncated, but you can view the full file.</div></div></main>`));
+      } else if (url.pathname === '/other/aa0005') {
+        res.end(doc(`<main class="gist-content"><div class="gisthead"></div><div class="gist-description">Abort sample</div>
+          <div class="file"><div class="file-info"><a href="#file-0">abort.txt</a></div>
+          <a href="/other/aa0005/raw/abort.txt">Raw</a>
+          <div class="blob-code-inner">ABORT_VISIBLE</div>
+          <div class="js-truncated-notice">This file has been truncated, but you can view the full file.</div></div></main>`));
+      } else if (url.pathname === '/other/aa0006') {
+        res.end(doc(`<main class="gist-content"><div class="gisthead"></div><div class="gist-description">Redirect login sample</div>
+          <div class="file"><div class="file-info"><a href="#file-0">bad-login.txt</a></div>
+          <a href="/other/aa0006/raw/bad-login.txt">Raw</a>
+          <div class="blob-code-inner">SAFE_VISIBLE_LOGIN</div>
+          <div class="js-truncated-notice">This file has been truncated, but you can view the full file.</div></div></main>`));
+      } else if (url.pathname === '/other/aa0007') {
+        res.end(doc(`<main class="gist-content"><div class="gisthead"></div><div class="gist-description">Redirect cross-gist sample</div>
+          <div class="file"><div class="file-info"><a href="#file-0">bad-cross.txt</a></div>
+          <a href="/other/aa0007/raw/bad-cross.txt">Raw</a>
+          <div class="blob-code-inner">SAFE_VISIBLE_CROSS</div>
+          <div class="js-truncated-notice">This file has been truncated, but you can view the full file.</div></div></main>`));
+      } else if (url.pathname === '/other/aa0008') {
+        res.end(doc(`<main class="gist-content"><div class="gisthead"></div><div class="gist-description">HTML raw sample</div>
+          <div class="file"><div class="file-info"><a href="#file-0">bad-html.txt</a></div>
+          <a href="/other/aa0008/raw/bad-html.txt">Raw</a>
+          <div class="blob-code-inner">SAFE_VISIBLE_HTML</div>
+          <div class="js-truncated-notice">This file has been truncated, but you can view the full file.</div></div></main>`));
+      } else {
+        res.writeHead(404).end();
+      }
+      return;
+    }
+
+    if (host === 'gist.githubusercontent.com') {
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+      if (url.pathname === '/other/aa0001/raw/a001001/truncated.txt') {
+        res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' }).end(truncatedFull);
+      } else if (url.pathname === '/other/aa0002/raw/a002002/notes.md') {
+        res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' }).end(markdownSource);
+      } else if (url.pathname === '/other/aa0004/raw/a004004/denied.txt') {
+        res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' }).end('DENIED_RECOVERED_RAW');
+      } else if (url.pathname === '/other/aa0005/raw/a005005/abort.txt') {
+        res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' }).end('ABORT_RAW_TEXT');
+      } else if (url.pathname === '/evil/cafebabe99/raw/evil.js') {
+        res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' }).end('HIJACKED_CDN_PAYLOAD');
+      } else {
+        res.writeHead(404).end();
+      }
+      return;
+    }
+
+    res.writeHead(404).end();
+  });
+
+  await new Promise(resolve => fixture.listen(0, '127.0.0.1', resolve));
+  const port = fixture.address().port;
+  const activeHostRequests = new Map();
+  const abortedHostIds = [];
+
+  function hostHttpsGet(targetUrl, id, redirectsLeft = 5) {
+    return new Promise(resolve => {
+      const parsed = new URL(targetUrl);
+      const req = https.request({
+        hostname: '127.0.0.1',
+        port,
+        path: parsed.pathname + parsed.search,
+        method: 'GET',
+        headers: { Host: parsed.hostname },
+        rejectUnauthorized: false,
+      }, res => {
+        if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location && redirectsLeft > 0) {
+          res.resume();
+          const next = new URL(res.headers.location, targetUrl).href;
+          hostHttpsGet(next, id, redirectsLeft - 1).then(resolve);
+          return;
+        }
+        const chunks = [];
+        res.on('data', chunk => chunks.push(chunk));
+        res.on('end', () => {
+          activeHostRequests.delete(id);
+          const responseHeaders = Object.entries(res.headers)
+            .map(([k, v]) => `${k}: ${Array.isArray(v) ? v.join(', ') : v}`).join('\r\n');
+          resolve({
+            status: res.statusCode,
+            finalUrl: targetUrl,
+            responseHeaders,
+            responseText: Buffer.concat(chunks).toString('utf8'),
+          });
+        });
+      });
+      activeHostRequests.set(id, req);
+      req.on('error', () => {
+        activeHostRequests.delete(id);
+        resolve({ error: abortedHostIds.includes(id) ? 'aborted' : 'network' });
+      });
+      req.end();
+    });
+  }
+
+  let cspBrowser;
+  try {
+    cspBrowser = await chromium.launch({
+      channel: 'chromium',
+      executablePath: process.env.GIST_CHROMIUM,
+      args: [
+        '--no-proxy-server',
+        `--host-resolver-rules=MAP gist.github.com 127.0.0.1:${port}, MAP gist.githubusercontent.com 127.0.0.1:${port}, MAP * ~NOTFOUND`,
+        `--ignore-certificate-errors-spki-list=${certHash}`,
+      ],
+    });
+    const context = await cspBrowser.newContext({ locale: 'zh-CN' });
+    await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: 'https://gist.github.com' });
+    const page = await context.newPage();
+    page.setDefaultTimeout(6500);
+    const errors = [];
+    page.on('pageerror', error => errors.push(error.message));
+
+    await page.exposeFunction('__gmXhrHost', async details => {
+      if (denyConnect) return { error: 'denied' };
+      if (forceTimeout) return { error: 'timeout' };
+      return hostHttpsGet(details.url, details.id);
+    });
+    await page.exposeFunction('__gmXhrAbort', id => {
+      abortedHostIds.push(id);
+      activeHostRequests.get(id)?.destroy();
+      activeHostRequests.delete(id);
+    });
+
+    await page.goto('https://gist.github.com/tester/starred');
+    // Proof that real browser CSP blocks in-page fetch when following 301 to gist.githubusercontent.com.
+    const pageFetchBlocked = await page.evaluate(async () => {
+      try {
+        await fetch('https://gist.github.com/other/aa0001/raw/truncated.txt', {
+          mode: 'cors', credentials: 'omit', cache: 'no-store',
+        });
+        return false;
+      } catch {
+        return true;
+      }
+    });
+    assert.equal(pageFetchBlocked, true, 'Page fetch following 301 to gist.githubusercontent.com must be blocked by CSP');
+
+    await mountUserscript(page, [['locale', 'zh-CN']]);
+    const openOrb = () => page.getByRole('button', { name: '打开 Gist 工作台', exact: true });
+    await openOrb().click();
+    await page.getByRole('heading', { name: '我的收藏', exact: true }).waitFor();
+
+    // 1. Truncated Gist under real CSP + 301 redirect: GM_xmlhttpRequest loads full Raw from CDN with no error.
+    await page.locator('.card[data-path="/other/aa0001"] .card-title').click();
+    await page.locator('.detail-source').filter({ hasText: 'FULL_RAW_FROM_CDN_301_LINE_3' }).waitFor();
+    assert.equal(await page.locator('.editor-notice').count(), 0);
+    assert(serverHits.some(hit => hit.host === 'gist.githubusercontent.com' && hit.pathname === '/other/aa0001/raw/a001001/truncated.txt'));
+    await page.getByRole('button', { name: '复制', exact: true }).click();
+    await page.getByText('已复制文件内容', { exact: true }).waitFor();
+    assert.equal(await page.evaluate(() => navigator.clipboard.readText()), truncatedFull);
+
+    // 2. Small complete DOM text file (lyra.txt, 98 lines): skips Raw completely, 0 GM_XHR calls, copyable.
+    await page.locator('.back').click();
+    const xhrBeforeLyra = await page.evaluate(() => window.__gmXhrLog.length);
+    const hitsBeforeLyra = serverHits.length;
+    await page.locator('.card[data-path="/other/aa0003"] .card-title').click();
+    await page.locator('.detail-source').filter({ hasText: 'lyra line 98' }).waitFor();
+    await page.waitForTimeout(200);
+    assert.equal(await page.locator('.editor-notice').count(), 0);
+    assert.equal(await page.evaluate(() => window.__gmXhrLog.length), xhrBeforeLyra, 'Complete DOM text file must skip GM_xmlhttpRequest');
+    assert.equal(serverHits.slice(hitsBeforeLyra).filter(hit => hit.pathname.includes('/raw/')).length, 0);
+    await page.getByRole('button', { name: '复制', exact: true }).click();
+    await page.getByText('已复制文件内容', { exact: true }).waitFor();
+    assert.equal(await page.evaluate(() => navigator.clipboard.readText()), lyraText);
+
+    // 3. Markdown Gist (only .markdown-body, 0 blob rows): readable preview while pending, full source after 301 Raw.
+    await page.locator('.back').click();
+    const mdGate = mdRawGate = deferred();
+    await page.locator('.card[data-path="/other/aa0002"] .card-title').click();
+    await page.locator('.editor-body').filter({ hasText: 'Markdown Rendered Fallback' }).waitFor();
+    assert.equal(await page.locator('.markdown-toggle').isDisabled(), true);
+    mdGate.resolve();
+    await page.locator('.detail-source').filter({ hasText: 'const fromRaw = 42;' }).waitFor();
+    assert.equal(await page.locator('.editor-notice').count(), 0);
+    assert.equal(await page.locator('.markdown-toggle').isDisabled(), false);
+    await page.getByRole('button', { name: '预览', exact: true }).click();
+    await page.locator('.editor-body').filter({ hasText: 'Markdown Rendered Fallback' }).waitFor();
+    await page.getByRole('button', { name: '源码', exact: true }).click();
+
+    // 3b. Markdown Gist when Raw fails: preview stays visible (not blank), Retry recovers source.
+    await page.locator('.back').click();
+    mdRawShouldFail = true;
+    await page.goto('https://gist.github.com/other/aa0002');
+    await mountUserscript(page, [['locale', 'zh-CN']]);
+    await openOrb().click();
+    await page.locator('.retry-raw').waitFor();
+    await page.locator('.editor-body').filter({ hasText: 'Markdown Rendered Fallback' }).waitFor();
+    mdRawShouldFail = false;
+    await page.locator('.retry-raw').click();
+    await page.locator('.detail-source').filter({ hasText: 'const fromRaw = 42;' }).waitFor();
+    assert.equal(await page.locator('.retry-raw').count(), 0);
+
+    // 4. @connect denied: clean fallback to visibleCode, copy button stays visible & copies visibleCode, no loop, Retry works.
+    await page.goto('https://gist.github.com/tester/starred');
+    await mountUserscript(page, [['locale', 'zh-CN']]);
+    await openOrb().click();
+    denyConnect = true;
+    const xhrBeforeDeny = await page.evaluate(() => window.__gmXhrLog.length);
+    await page.locator('.card[data-path="/other/aa0004"] .card-title').click();
+    await page.locator('.retry-raw').waitFor();
+    await page.waitForTimeout(200);
+    assert.equal(await page.evaluate(() => window.__gmXhrLog.length), xhrBeforeDeny + 1, 'Denied @connect must not re-prompt in a loop');
+    assert.match(await page.locator('.detail-source').textContent(), /VISIBLE_FALLBACK_COPYABLE/);
+    await page.getByRole('button', { name: '复制', exact: true }).click();
+    await page.getByText('已复制文件内容', { exact: true }).waitFor();
+    assert.equal(await page.evaluate(() => navigator.clipboard.readText()), 'VISIBLE_FALLBACK_COPYABLE');
+    // Timeout fallback also preserves copyable visibleCode and Retry.
+    denyConnect = false;
+    forceTimeout = true;
+    await page.locator('.retry-raw').click();
+    await page.locator('.retry-raw').waitFor();
+    await page.getByRole('button', { name: '复制', exact: true }).waitFor();
+    forceTimeout = false;
+    await page.locator('.retry-raw').click();
+    await page.locator('.detail-source').filter({ hasText: 'DENIED_RECOVERED_RAW' }).waitFor();
+    assert.equal(await page.locator('.retry-raw').count(), 0);
+
+    // 5. Abort: leaving detail aborts in-flight GM_xmlhttpRequest via req.abort().
+    await page.locator('.back').click();
+    const holdAbort = abortGate = deferred();
+    await page.locator('.card[data-path="/other/aa0005"] .card-title').click();
+    await page.locator('.detail-editor').waitFor();
+    await page.waitForFunction(() => window.__gmXhrLog.some(item => item.url.includes('/other/aa0005/raw/abort.txt')));
+    await page.locator('.back').click();
+    assert.equal(await page.evaluate(() => window.__gmXhrLog.some(item => item.url.includes('/other/aa0005/raw/abort.txt') && item.aborted)), true);
+    assert(abortedHostIds.length >= 1, 'Leaving detail must call GM_xmlhttpRequest abort()');
+    holdAbort.resolve();
+
+    // 6. Security rejections on finalUrl / HTML response under real 301/302 redirects.
+    for (const [gistPath, safeText, forbiddenPattern] of [
+      ['/other/aa0006', 'SAFE_VISIBLE_LOGIN', /LOGIN_PAGE_SECRET/],
+      ['/other/aa0007', 'SAFE_VISIBLE_CROSS', /HIJACKED_CDN_PAYLOAD/],
+      ['/other/aa0008', 'SAFE_VISIBLE_HTML', /not raw/],
+    ]) {
+      await page.locator(`.card[data-path="${gistPath}"] .card-title`).click();
+      await page.locator('.retry-raw').waitFor();
+      const displayed = await page.locator('.detail-source').textContent();
+      assert(displayed.includes(safeText), `Fallback visibleCode missing for ${gistPath}`);
+      assert.doesNotMatch(displayed, forbiddenPattern, `Untrusted payload leaked for ${gistPath}`);
+      await page.locator('.back').click();
+    }
+
+    assert.deepEqual(errors, []);
+    await context.close();
+  } finally {
+    await cspBrowser?.close();
+    fixture.close();
+    await fs.rm(tmp, { recursive: true, force: true });
   }
 }
 
