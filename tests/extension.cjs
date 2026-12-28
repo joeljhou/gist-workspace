@@ -6,6 +6,7 @@ const { execFileSync } = require('node:child_process');
 const os = require('node:os');
 const path = require('node:path');
 const { chromium } = require(process.env.GIST_PLAYWRIGHT || 'playwright');
+const { checkFabLayout } = require('./fab-layout.cjs');
 
 const extension = path.join(__dirname, '../dist/extension');
 const outside = 'https://site-fixture.test';
@@ -256,6 +257,7 @@ async function run() {
     assert.equal(library.url(), 'https://gist.github.com/discover');
     assert.equal(home.url(), outside + '/docs');
     await checkPreferences(worker, library, home);
+    await checkFabLayout(library);
     await worker.evaluate(() => chrome.storage.local.set({ locale: 'en', theme: 'light' }));
     await library.reload();
     await library.getByRole('heading', { name: 'Library', exact: true }).waitFor();

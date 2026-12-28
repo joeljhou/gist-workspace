@@ -493,6 +493,7 @@
     window.addEventListener('resize', place);
     window.visualViewport?.addEventListener('resize', place);
     window.visualViewport?.addEventListener('scroll', place);
+    compactLayout.addEventListener('change', place);
 
     launcher.addEventListener('pointerdown', event => {
       if (!event.isTrusted || !event.isPrimary || event.button !== 0 || press) return;

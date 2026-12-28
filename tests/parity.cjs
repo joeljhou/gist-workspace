@@ -14,6 +14,7 @@ const checkPhase2Rest = require('./phase2-rest.cjs');
 const checkPhase3Startup = require('./phase3-startup.cjs');
 const checkPhase3Editor = require('./phase3-editor.cjs');
 const checkPhase3Comments = require('./phase3-comments.cjs');
+const { checkFabLayout } = require('./fab-layout.cjs');
 const samples = require('./language-samples.json');
 
 const origin = 'https://gist.github.com';
@@ -605,6 +606,7 @@ async function run(mode) {
     await library.getByRole('heading', { name: '代码库', exact: true }).waitFor();
     assert.equal(library.url(), origin + '/discover');
     assert.equal(external.url(), 'https://other.test/');
+    await checkFabLayout(library);
     await checkMobileLibrary(browser, library);
     assert.deepEqual(errors, []);
     console.log(`PASS ${mode}: localized desktop and mobile views, light/dark syntax, search, 52-language chip folding, word wrap and source fidelity, previews, inline renaming, comment image upload and rendering, draft confirmations, publish/delete with cancellation and retry, unified control panel, bidirectional URL routing, launcher and routing.`);
@@ -908,7 +910,7 @@ async function checkMobileLibrary(browser, page) {
   const mobile = await browser.newCDPSession(page);
   const card = page.locator('.card').first();
   await card.waitFor();
-  for (const [width, height] of [[320, 640], [375, 667], [390, 664], [430, 776], [440, 830]]) {
+  for (const [width, height] of [[320, 640], [375, 667], [390, 664], [430, 776], [440, 830], [523, 697], [550, 800]]) {
     await mobile.send('Emulation.setDeviceMetricsOverride', { width, height, mobile: true, deviceScaleFactor: 1 });
     await page.waitForFunction(expected => {
       const orb = document.querySelector('#gist-workspace-extension').shadowRoot.querySelector('dialog .gw-main');
@@ -918,17 +920,24 @@ async function checkMobileLibrary(browser, page) {
       const workspace = node.closest('dialog');
       const preview = node.querySelector('.card-preview').getBoundingClientRect();
       const launcher = workspace.querySelector('.gw-main').getBoundingClientRect();
+      const content = workspace.querySelector('.content').getBoundingClientRect();
       const nav = workspace.querySelector('.nav');
       return {
         width: workspace.clientWidth, scrollWidth: workspace.scrollWidth,
+        docScrollWidth: document.documentElement.scrollWidth,
         previewInView: preview.bottom <= visualViewport.height,
-        launcherHeight: launcher.height, launcherBesideCard: launcher.left >= node.getBoundingClientRect().right,
+        launcherHeight: launcher.height, launcherInView: launcher.left >= 0 && launcher.right <= innerWidth,
+        contentFits: content.left >= 5 && content.right <= innerWidth - 5 && innerWidth - content.right <= 8,
         navigationFits: nav.scrollWidth === nav.clientWidth,
       };
     });
-    assert.deepEqual(layout, { width, scrollWidth: width, previewInView: true, launcherHeight: 44, launcherBesideCard: true, navigationFits: true });
+    assert.deepEqual(layout, {
+      width, scrollWidth: width, docScrollWidth: width, previewInView: true, launcherHeight: 44,
+      launcherInView: true, contentFits: true, navigationFits: true,
+    });
     if (width === 320 || width === 390) await checkCompactSettings(page, width, mobile);
   }
+  await mobile.send('Emulation.setDeviceMetricsOverride', { width: 440, height: 830, mobile: true, deviceScaleFactor: 1 });
   await choosePreference(page, 'en');
   await page.locator('.card-title').first().click();
   await page.getByRole('button', { name: 'README.md', exact: true }).click();
@@ -998,7 +1007,9 @@ async function checkMobileLibrary(browser, page) {
   assert.equal(left.x, 4);
   assert.equal(await orb.getAttribute('aria-pressed'), 'true', 'A drag in the open workspace must not toggle it');
   assert.equal(await workspace.evaluate(node => node.scrollTop), scrollBeforeDrag, 'Dragging the orb must not scroll the workspace');
-  assert((await page.locator('.card').first().boundingBox()).x >= left.x + left.width);
+  const leftCard = await page.locator('.card').first().boundingBox();
+  assert(leftCard.x >= 5 && leftCard.x + leftCard.width <= 435, 'Cards should keep the mobile gutters after the orb docks left');
+  assert(await workspace.evaluate(node => node.scrollWidth === node.clientWidth && document.documentElement.scrollWidth <= innerWidth));
   await Promise.all([page.waitForURL(origin + '/fixture'), orb.click()]);
   await page.getByRole('button', { name: '打开 Gist 工作台', exact: true }).waitFor();
   assert.equal((await orb.boundingBox()).x, 4);
