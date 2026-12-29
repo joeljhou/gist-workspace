@@ -63,14 +63,10 @@
   const legacyOpenParam = 'gist-workspace';
   const discoverPath = '/discover';
   const librarySorts = {
-    'created-desc': [t('最近创建', 'Newest first'), 'created', 'desc'],
-    'created-asc': [t('最早创建', 'Oldest first'), 'created', 'asc'],
+    'created-desc': [t('最近创建', 'Recently created'), 'created', 'desc'],
+    'created-asc': [t('最早创建', 'Least recently created'), 'created', 'asc'],
     'updated-desc': [t('最近更新', 'Recently updated'), 'updated', 'desc'],
     'updated-asc': [t('最早更新', 'Least recently updated'), 'updated', 'asc'],
-  };
-  const myGistsSortLabels = {
-    'created-desc': t('最近创建', 'Recently created'),
-    'created-asc': t('最早创建', 'Least recently created'),
   };
   const searchSorts = {
     best: [t('最佳匹配', 'Best match'), '', ''],
@@ -3006,7 +3002,7 @@ button.tag-chip:hover,.tag-chip[aria-pressed="true"]{background:var(--accent-bg)
     });
     if (visibility) controls.append(visibility.menu);
     const sortOptions = Object.entries(remote ? searchSorts : librarySorts)
-      .map(([key, [label]]) => [key, state.scope === 'mine' ? myGistsSortLabels[key] ?? label : label]);
+      .map(([key, [label]]) => [key, label]);
     const currentSort = remote ? state.publicSort : starred ? state.starredSort : state.personalSort;
     const sort = libraryFilterMenu('library-sort', t('排序', 'Sort'), sortOptions, currentSort, value => {
       state.page = 1;
